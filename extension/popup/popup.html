@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agy Thinking Delegation</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="title-row">
+        <h1>Agy Delegation Bridge</h1>
+        <span id="statusBadge" class="badge disconnected">Disconnected</span>
+      </div>
+      <p id="statusDetail" class="muted">Connecting to local MCP server...</p>
+    </header>
+
+    <section class="card">
+      <h2>Bridge Connection</h2>
+      <div class="port-row">
+        <label for="portInput">Local Port</label>
+        <input id="portInput" type="number" min="1024" max="65535" value="47891" />
+        <button id="reconnectBtn" type="button">Reconnect</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Pinned Tabs</h2>
+      <div class="provider-row" data-provider="gemini">
+        <div>
+          <strong>Gemini</strong>
+          <div id="geminiMeta" class="muted small">Not opened</div>
+        </div>
+        <button id="openGeminiBtn" type="button" class="secondary">Open &amp; Pin</button>
+      </div>
+      <div class="provider-row" data-provider="deepseek">
+        <div>
+          <strong>DeepSeek</strong>
+          <div id="deepseekMeta" class="muted small">Not opened</div>
+        </div>
+        <button id="openDeepseekBtn" type="button" class="secondary">Open &amp; Pin</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Quick Test</h2>
+      <div class="test-controls">
+        <select id="testProvider" aria-label="Provider">
+          <option value="gemini">Gemini</option>
+          <option value="deepseek">DeepSeek</option>
+        </select>
+        <label class="checkbox-label">
+          <input id="testNewChat" type="checkbox" checked />
+          New chat
+        </label>
+      </div>
+      <textarea
+        id="testPrompt"
+        rows="2"
+        placeholder="Reply with one short sentence confirming you received this."
+      >Reply with one short sentence confirming you received this.</textarea>
+      <button id="runTestBtn" type="button" class="primary full-width">Send Test Prompt</button>
+      <pre id="testOutput" class="output hidden"></pre>
+    </section>
+
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

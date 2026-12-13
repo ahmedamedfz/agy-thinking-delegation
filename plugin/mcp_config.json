@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "thinking-delegation-bridge": {
+      "command": "node",
+      "args": [
+        "c:/Users/ahmad/Documents/Gemini/agy-thinking-delegation/mcp-server/dist/index.js"
+      ],
+      "env": {
+        "BRIDGE_PORT": "47891"
+      }
+    }
+  }
+}

@@ -1,0 +1,451 @@
+const DEFAULT_PORT = 47891;
+const RECONNECT_ALARM = "agy_bridge_reconnect";
+const KEEPALIVE_ALARM = "agy_bridge_keepalive";
+
+const PROVIDERS = {
+  gemini: {
+    name: "gemini",
+    homeUrl: "https://gemini.google.com/app",
+    urlPattern: "https://gemini.google.com/*",
+    host: "gemini.google.com",
+    scripts: ["content/common.js", "content/adapters/gemini.js"],
+  },
+  deepseek: {
+    name: "deepseek",
+    homeUrl: "https://chat.deepseek.com/",
+    urlPattern: "https://chat.deepseek.com/*",
+    host: "chat.deepseek.com",
+    scripts: ["content/common.js", "content/adapters/deepseek.js"],
+  },
+};
+
+// Active WebSocket connection (ephemeral — re-established automatically on SW wake)
+let ws = null;
+let keepaliveTimer = null;
+
+async function getConfig() {
+  const { wsPort = DEFAULT_PORT } = await chrome.storage.local.get("wsPort");
+  return { wsPort };
+}
+
+async function setConnectionState(connected, lastError = null) {
+  await chrome.storage.local.set({
+    bridgeConnected: connected,
+    bridgeLastError: lastError,
+    bridgeUpdatedAt: Date.now(),
+  });
+  try {
+    await chrome.action.setBadgeText({ text: connected ? "ON" : "OFF" });
+    await chrome.action.setBadgeBackgroundColor({
+      color: connected ? "#16a34a" : "#64748b",
+    });
+  } catch {
+    // Ignore badge errors if action is unavailable
+  }
+}
+
+async function ensureAlarms() {
+  const reconnect = await chrome.alarms.get(RECONNECT_ALARM);
+  if (!reconnect) {
+    chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  }
+  const keepalive = await chrome.alarms.get(KEEPALIVE_ALARM);
+  if (!keepalive) {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
+  }
+}
+
+function stopKeepaliveTimer() {
+  if (keepaliveTimer) {
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+}
+
+function startKeepaliveTimer() {
+  stopKeepaliveTimer();
+  keepaliveTimer = setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: "pong" }));
+      } catch {
+        // Ignore; onclose will handle reconnect
+      }
+    } else {
+      stopKeepaliveTimer();
+    }
+  }, 20_000);
+}
+
+async function connectWebSocket() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  const { wsPort } = await getConfig();
+  const url = `ws://127.0.0.1:${wsPort}`;
+
+  try {
+    const socket = new WebSocket(url);
+    ws = socket;
+
+    socket.addEventListener("open", async () => {
+      const manifest = chrome.runtime.getManifest();
+      socket.send(
+        JSON.stringify({
+          type: "hello",
+          extensionVersion: manifest.version,
+        })
+      );
+      startKeepaliveTimer();
+      await setConnectionState(true, null);
+    });
+
+    socket.addEventListener("message", async (event) => {
+      await handleBridgeMessage(socket, String(event.data));
+    });
+
+    socket.addEventListener("close", async () => {
+      if (ws === socket) {
+        ws = null;
+        stopKeepaliveTimer();
+        await setConnectionState(false, "Disconnected from local MCP bridge");
+      }
+    });
+
+    socket.addEventListener("error", async () => {
+      if (ws === socket) {
+        await setConnectionState(false, `Unable to reach ws://127.0.0.1:${wsPort}`);
+      }
+    });
+  } catch (err) {
+    await setConnectionState(false, err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function handleBridgeMessage(socket, raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    return;
+  }
+
+  if (msg.type !== "request" || !msg.id) {
+    return;
+  }
+
+  try {
+    let payload;
+    if (msg.action === "status") {
+      payload = { tabs: await getAllProviderStatuses() };
+    } else if (msg.action === "ask") {
+      payload = await handleAskRequest(msg.payload);
+    } else {
+      throw new Error(`Unknown bridge action: ${msg.action}`);
+    }
+
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "response", id: msg.id, payload }));
+    }
+  } catch (err) {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: "error",
+          id: msg.id,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+}
+
+async function getPinnedTabMap() {
+  const { pinnedTabs = {} } = await chrome.storage.local.get("pinnedTabs");
+  return pinnedTabs;
+}
+
+async function savePinnedTabId(provider, tabId) {
+  const map = await getPinnedTabMap();
+  map[provider] = tabId;
+  await chrome.storage.local.set({ pinnedTabs: map });
+}
+
+function urlMatchesProvider(url, providerKey) {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === PROVIDERS[providerKey].host;
+  } catch {
+    return false;
+  }
+}
+
+async function findExistingProviderTab(providerKey) {
+  const cfg = PROVIDERS[providerKey];
+  const pinnedMap = await getPinnedTabMap();
+  const savedId = pinnedMap[providerKey];
+
+  if (typeof savedId === "number") {
+    try {
+      const tab = await chrome.tabs.get(savedId);
+      if (tab && urlMatchesProvider(tab.url, providerKey)) {
+        return tab;
+      }
+    } catch {
+      // Tab was closed
+    }
+  }
+
+  const tabs = await chrome.tabs.query({ url: cfg.urlPattern });
+  if (tabs.length === 0) {
+    return null;
+  }
+
+  const pinned = tabs.find((t) => t.pinned);
+  const chosen = pinned ?? tabs[0];
+  if (chosen.id) {
+    await savePinnedTabId(providerKey, chosen.id);
+  }
+  return chosen;
+}
+
+function waitForTabComplete(tabId, timeoutMs = 25_000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(new Error("Timed out waiting for tab to finish loading."));
+    }, timeoutMs);
+
+    const listener = (updatedTabId, info) => {
+      if (updatedTabId === tabId && info.status === "complete") {
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }
+    };
+
+    chrome.tabs.onUpdated.addListener(listener);
+
+    (async () => {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab?.status === "complete") {
+          clearTimeout(timer);
+          chrome.tabs.onUpdated.removeListener(listener);
+          resolve();
+        }
+      } catch {
+        // Ignore if tab no longer exists
+      }
+    })();
+  });
+}
+
+async function ensurePinnedProviderTab(providerKey, makeActive = false) {
+  const cfg = PROVIDERS[providerKey];
+  let tab = await findExistingProviderTab(providerKey);
+
+  if (!tab) {
+    tab = await chrome.tabs.create({
+      url: cfg.homeUrl,
+      pinned: true,
+      active: makeActive,
+    });
+    if (tab.id) {
+      await savePinnedTabId(providerKey, tab.id);
+      await waitForTabComplete(tab.id);
+      // Give SPA frameworks a brief moment to hydrate
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    return tab;
+  }
+
+  if (tab.id && (!tab.pinned || makeActive)) {
+    tab = await chrome.tabs.update(tab.id, {
+      pinned: true,
+      ...(makeActive ? { active: true } : {}),
+    });
+  }
+
+  if (tab.id && tab.status !== "complete") {
+    await waitForTabComplete(tab.id);
+  }
+
+  return tab;
+}
+
+async function sendToTabWithAutoInject(tabId, providerKey, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes("Receiving end does not exist") && !msg.includes("Could not establish connection")) {
+      throw err;
+    }
+    // Inject content scripts dynamically for tabs that were open before extension load
+    const cfg = PROVIDERS[providerKey];
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: cfg.scripts,
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    return await chrome.tabs.sendMessage(tabId, message);
+  }
+}
+
+async function getAllProviderStatuses() {
+  const statuses = [];
+  for (const key of Object.keys(PROVIDERS)) {
+    const tab = await findExistingProviderTab(key);
+    statuses.push({
+      provider: key,
+      tabId: tab?.id ?? null,
+      url: tab?.url ?? null,
+      pinned: Boolean(tab?.pinned),
+      ready: Boolean(tab?.id && tab?.status === "complete"),
+    });
+  }
+  return statuses;
+}
+
+async function handleAskRequest({ provider, prompt, newChat = true, timeoutMs = 120_000 }) {
+  if (!PROVIDERS[provider]) {
+    return {
+      ok: false,
+      provider,
+      status: "error",
+      reason: `Unsupported provider: ${provider}`,
+    };
+  }
+
+  const tab = await ensurePinnedProviderTab(provider, false);
+  if (!tab?.id) {
+    return {
+      ok: false,
+      provider,
+      status: "error",
+      reason: `Could not open or locate pinned tab for ${provider}.`,
+    };
+  }
+
+  const response = await sendToTabWithAutoInject(tab.id, provider, {
+    type: "DELEGATE_ASK",
+    provider,
+    prompt,
+    newChat,
+    timeoutMs,
+  });
+
+  if (response?.status === "needs_user_action") {
+    try {
+      await chrome.tabs.update(tab.id, { active: true });
+      await chrome.action.setBadgeText({ text: "!" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return {
+    ...response,
+    provider,
+    tabId: tab.id,
+  };
+}
+
+// Lifecycle listeners
+chrome.runtime.onInstalled.addListener(async () => {
+  await ensureAlarms();
+  await connectWebSocket();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  await ensureAlarms();
+  await connectWebSocket();
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === RECONNECT_ALARM || alarm.name === KEEPALIVE_ALARM) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      await connectWebSocket();
+    } else {
+      try {
+        ws.send(JSON.stringify({ type: "pong" }));
+      } catch {
+        await connectWebSocket();
+      }
+    }
+  }
+});
+
+// Messages from Popup UI
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  (async () => {
+    try {
+      if (message.type === "POPUP_GET_STATE") {
+        const stored = await chrome.storage.local.get([
+          "wsPort",
+          "bridgeConnected",
+          "bridgeLastError",
+        ]);
+        const tabs = await getAllProviderStatuses();
+        sendResponse({
+          ok: true,
+          wsPort: stored.wsPort ?? DEFAULT_PORT,
+          connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+          lastError: stored.bridgeLastError ?? null,
+          tabs,
+        });
+        return;
+      }
+
+      if (message.type === "POPUP_RECONNECT") {
+        if (typeof message.wsPort === "number" && message.wsPort > 0) {
+          await chrome.storage.local.set({ wsPort: message.wsPort });
+        }
+        if (ws) {
+          ws.close();
+          ws = null;
+        }
+        await connectWebSocket();
+        await new Promise((r) => setTimeout(r, 400));
+        sendResponse({
+          ok: true,
+          connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+        });
+        return;
+      }
+
+      if (message.type === "POPUP_OPEN_PINNED") {
+        const tab = await ensurePinnedProviderTab(message.provider, true);
+        sendResponse({ ok: true, tabId: tab?.id ?? null });
+        return;
+      }
+
+      if (message.type === "POPUP_TEST_ASK") {
+        const res = await handleAskRequest({
+          provider: message.provider,
+          prompt: message.prompt,
+          newChat: Boolean(message.newChat),
+          timeoutMs: 90_000,
+        });
+        sendResponse(res);
+        return;
+      }
+
+      sendResponse({ ok: false, error: "Unknown popup message type" });
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+  return true;
+});
+
+// Attempt initial connection when SW loads
+ensureAlarms();
+connectWebSocket();

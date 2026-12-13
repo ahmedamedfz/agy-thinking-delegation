@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Agy Thinking Delegation Bridge",
+  "version": "0.1.0",
+  "description": "Bridges pinned Gemini and DeepSeek web tabs to the local Antigravity MCP server for token-efficient multi-model delegation.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://chat.deepseek.com/*"
+  ],
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Agy Thinking Delegation",
+    "default_popup": "popup/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content/common.js", "content/adapters/gemini.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://chat.deepseek.com/*"],
+      "js": ["content/common.js", "content/adapters/deepseek.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

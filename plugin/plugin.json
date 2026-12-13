@@ -1,0 +1,11 @@
+{
+  "name": "thinking-delegation",
+  "displayName": "Thinking Delegation (Web AI Bridge)",
+  "description": "Delegate research and second-opinion questions to your pinned Gemini and DeepSeek web tabs via a local Chrome Extension bridge for token-efficient multi-model perspectives.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Check web AI bridge status and verify Gemini and DeepSeek tabs are ready",
+    "Ask DeepSeek for a second opinion on this architecture",
+    "Compare Gemini and DeepSeek perspectives on this design tradeoff"
+  ]
+}

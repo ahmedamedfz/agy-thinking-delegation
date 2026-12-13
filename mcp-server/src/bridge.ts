@@ -1,14 +1,34 @@
 import { WebSocketServer, WebSocket } from "ws";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import type { AttachmentPayload } from "./file-broker.js";
 
 export type Provider = "gemini" | "deepseek";
+export type ControlCommand =
+  | "focus"
+  | "ensure"
+  | "stop"
+  | "reset"
+  | "set_mode"
+  | "health";
+export type ChatsAction = "list" | "switch" | "history" | "new_chat";
 
 export interface AskOptions {
   provider: Provider;
   prompt: string;
   newChat?: boolean;
+  projectName?: string;
   timeoutMs?: number;
+  attachments?: AttachmentPayload[];
+}
+
+export interface NotebookStatus {
+  ok: boolean;
+  usedNotebook: boolean;
+  notebookCreated: boolean;
+  notebookName?: string;
+  currentUrl?: string;
+  note?: string;
 }
 
 export interface AskResult {
@@ -19,6 +39,61 @@ export interface AskResult {
   reason?: string;
   tabId?: number;
   durationMs?: number;
+  notebookStatus?: NotebookStatus | null;
+}
+
+export interface StartAskResult {
+  ok: boolean;
+  provider: Provider;
+  accepted?: boolean;
+  beforeCount?: number;
+  status?: string;
+  reason?: string;
+  tabId?: number;
+  notebookStatus?: NotebookStatus | null;
+}
+
+export interface ResponseMeta {
+  isGenerating: boolean;
+  charCount: number;
+  hasCodeBlock: boolean;
+  responseCount: number;
+}
+
+export interface PollStateResult {
+  ok: boolean;
+  provider: Provider;
+  hasChallenge?: boolean;
+  status?: string;
+  reason?: string;
+  done: boolean;
+  isGenerating: boolean;
+  text: string;
+  meta: ResponseMeta;
+}
+
+export interface LastResponseResult {
+  ok: boolean;
+  provider: Provider;
+  text: string;
+  meta: ResponseMeta;
+  reason?: string;
+}
+
+export interface ControlOptions {
+  provider: Provider;
+  command: ControlCommand;
+  mode?: string;
+  enabled?: boolean;
+  projectName?: string;
+}
+
+export interface ChatsOptions {
+  provider: Provider;
+  action: ChatsAction;
+  chatId?: string;
+  lastN?: number;
+  projectName?: string;
 }
 
 export interface ProviderTabStatus {
@@ -68,6 +143,7 @@ export class ExtensionBridge {
       const wss = new WebSocketServer({
         host: "127.0.0.1",
         port: this.port,
+        maxPayload: 32 * 1024 * 1024, // 32MB for base64 file uploads
         verifyClient: (info: { origin?: string; req: IncomingMessage }) => {
           const origin = info.origin ?? info.req.headers.origin ?? "";
           if (origin.startsWith("chrome-extension://")) {
@@ -266,7 +342,9 @@ export class ExtensionBridge {
           provider: options.provider,
           prompt: options.prompt,
           newChat: options.newChat ?? true,
+          projectName: options.projectName,
           timeoutMs,
+          attachments: options.attachments ?? [],
         },
         timeoutMs + 10_000
       );
@@ -284,6 +362,64 @@ export class ExtensionBridge {
         durationMs: Date.now() - start,
       };
     }
+  }
+
+  async control(options: ControlOptions): Promise<Record<string, unknown>> {
+    return await this.sendRequest<Record<string, unknown>>(
+      "control",
+      {
+        provider: options.provider,
+        command: options.command,
+        mode: options.mode,
+        enabled: options.enabled,
+        projectName: options.projectName,
+      },
+      20_000
+    );
+  }
+
+  async chats(options: ChatsOptions): Promise<Record<string, unknown>> {
+    return await this.sendRequest<Record<string, unknown>>(
+      "chats",
+      {
+        provider: options.provider,
+        action: options.action,
+        chatId: options.chatId,
+        lastN: options.lastN,
+        projectName: options.projectName,
+      },
+      25_000
+    );
+  }
+
+  async getLastResponse(provider: Provider): Promise<LastResponseResult> {
+    return await this.sendRequest<LastResponseResult>(
+      "get_last_response",
+      { provider },
+      15_000
+    );
+  }
+
+  async startAsk(options: Omit<AskOptions, "timeoutMs">): Promise<StartAskResult> {
+    return await this.sendRequest<StartAskResult>(
+      "start_ask",
+      {
+        provider: options.provider,
+        prompt: options.prompt,
+        newChat: options.newChat ?? true,
+        projectName: options.projectName,
+        attachments: options.attachments ?? [],
+      },
+      30_000
+    );
+  }
+
+  async pollState(provider: Provider, beforeCount: number): Promise<PollStateResult> {
+    return await this.sendRequest<PollStateResult>(
+      "poll_state",
+      { provider, beforeCount },
+      15_000
+    );
   }
 
   close(): void {

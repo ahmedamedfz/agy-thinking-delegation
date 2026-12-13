@@ -1,5 +1,7 @@
 node_modules/
+.agy-backups/
 mcp-server/dist/
 *.log
 .DS_Store
 Thumbs.db
+test-gemini-*.html

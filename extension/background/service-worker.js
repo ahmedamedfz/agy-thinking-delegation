@@ -137,12 +137,30 @@ async function handleBridgeMessage(socket, raw) {
 
   try {
     let payload;
-    if (msg.action === "status") {
-      payload = { tabs: await getAllProviderStatuses() };
-    } else if (msg.action === "ask") {
-      payload = await handleAskRequest(msg.payload);
-    } else {
-      throw new Error(`Unknown bridge action: ${msg.action}`);
+    switch (msg.action) {
+      case "status":
+        payload = { tabs: await getAllProviderStatuses() };
+        break;
+      case "ask":
+        payload = await handleAskRequest(msg.payload);
+        break;
+      case "control":
+        payload = await handleControlRequest(msg.payload);
+        break;
+      case "chats":
+        payload = await handleChatsRequest(msg.payload);
+        break;
+      case "get_last_response":
+        payload = await handleGetLastResponseRequest(msg.payload);
+        break;
+      case "start_ask":
+        payload = await handleStartAskRequest(msg.payload);
+        break;
+      case "poll_state":
+        payload = await handlePollStateRequest(msg.payload);
+        break;
+      default:
+        throw new Error(`Unknown bridge action: ${msg.action}`);
     }
 
     if (socket.readyState === WebSocket.OPEN) {
@@ -256,7 +274,6 @@ async function ensurePinnedProviderTab(providerKey, makeActive = false) {
     if (tab.id) {
       await savePinnedTabId(providerKey, tab.id);
       await waitForTabComplete(tab.id);
-      // Give SPA frameworks a brief moment to hydrate
       await new Promise((r) => setTimeout(r, 1500));
     }
     return tab;
@@ -267,6 +284,14 @@ async function ensurePinnedProviderTab(providerKey, makeActive = false) {
       pinned: true,
       ...(makeActive ? { active: true } : {}),
     });
+  }
+
+  if (makeActive && tab.windowId) {
+    try {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    } catch {
+      // Non-fatal
+    }
   }
 
   if (tab.id && tab.status !== "complete") {
@@ -284,7 +309,6 @@ async function sendToTabWithAutoInject(tabId, providerKey, message) {
     if (!msg.includes("Receiving end does not exist") && !msg.includes("Could not establish connection")) {
       throw err;
     }
-    // Inject content scripts dynamically for tabs that were open before extension load
     const cfg = PROVIDERS[providerKey];
     await chrome.scripting.executeScript({
       target: { tabId },
@@ -292,6 +316,16 @@ async function sendToTabWithAutoInject(tabId, providerKey, message) {
     });
     await new Promise((r) => setTimeout(r, 300));
     return await chrome.tabs.sendMessage(tabId, message);
+  }
+}
+
+async function flagUserAction(tabId) {
+  try {
+    await chrome.tabs.update(tabId, { active: true });
+    await chrome.action.setBadgeText({ text: "!" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -310,7 +344,56 @@ async function getAllProviderStatuses() {
   return statuses;
 }
 
-async function handleAskRequest({ provider, prompt, newChat = true, timeoutMs = 120_000 }) {
+async function navigateTabToHome(tabId, providerKey) {
+  const cfg = PROVIDERS[providerKey];
+  await chrome.tabs.update(tabId, { url: cfg.homeUrl });
+  await waitForTabComplete(tabId);
+  await new Promise((r) => setTimeout(r, 1200));
+}
+
+function shouldNavigateHomeForNewChat(tab, providerKey, projectName) {
+  const url = tab?.url || "";
+  if (providerKey === "deepseek") {
+    // Always navigate to https://chat.deepseek.com/ if currently inside an existing chat thread
+    try {
+      const parsed = new URL(url);
+      return parsed.pathname !== "/" && parsed.pathname !== "";
+    } catch {
+      return true;
+    }
+  }
+  if (providerKey === "gemini") {
+    try {
+      const parsed = new URL(url);
+      // If stuck on /notebooks/create (unfinished creation screen), always return to /app first
+      if (parsed.pathname.includes("/notebooks/create") || parsed.pathname.includes("/notebook/create")) {
+        return true;
+      }
+      // If projectName is requested and we are already in /app or an existing /notebook(s)/<id> or /project(s)/<id>, let the adapter handle opening/creating the Notebook
+      if (projectName) {
+        return (
+          !parsed.pathname.startsWith("/app") &&
+          !parsed.pathname.startsWith("/notebook") &&
+          !parsed.pathname.startsWith("/project")
+        );
+      }
+      // Without projectName, navigate cleanly to /app for a fresh standalone chat
+      return parsed.pathname !== "/app" && parsed.pathname !== "/app/";
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function handleAskRequest({
+  provider,
+  prompt,
+  newChat = true,
+  projectName,
+  timeoutMs = 120_000,
+  attachments = [],
+}) {
   if (!PROVIDERS[provider]) {
     return {
       ok: false,
@@ -330,22 +413,27 @@ async function handleAskRequest({ provider, prompt, newChat = true, timeoutMs = 
     };
   }
 
+  let effectiveNewChat = newChat;
+  if (newChat && shouldNavigateHomeForNewChat(tab, provider, projectName)) {
+    await navigateTabToHome(tab.id, provider);
+    // For DeepSeek or Gemini without a projectName, navigating to homeUrl already guarantees a fresh chat
+    if (!projectName) {
+      effectiveNewChat = false;
+    }
+  }
+
   const response = await sendToTabWithAutoInject(tab.id, provider, {
     type: "DELEGATE_ASK",
     provider,
     prompt,
-    newChat,
+    newChat: effectiveNewChat,
+    projectName,
     timeoutMs,
+    attachments,
   });
 
   if (response?.status === "needs_user_action") {
-    try {
-      await chrome.tabs.update(tab.id, { active: true });
-      await chrome.action.setBadgeText({ text: "!" });
-      await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
-    } catch {
-      // Non-fatal
-    }
+    await flagUserAction(tab.id);
   }
 
   return {
@@ -353,6 +441,147 @@ async function handleAskRequest({ provider, prompt, newChat = true, timeoutMs = 
     provider,
     tabId: tab.id,
   };
+}
+
+async function handleStartAskRequest({
+  provider,
+  prompt,
+  newChat = true,
+  projectName,
+  attachments = [],
+}) {
+  if (!PROVIDERS[provider]) {
+    return { ok: false, provider, status: "error", reason: `Unsupported provider: ${provider}` };
+  }
+
+  const tab = await ensurePinnedProviderTab(provider, false);
+  if (!tab?.id) {
+    return { ok: false, provider, status: "error", reason: `Could not locate pinned tab for ${provider}.` };
+  }
+
+  let effectiveNewChat = newChat;
+  if (newChat && shouldNavigateHomeForNewChat(tab, provider, projectName)) {
+    await navigateTabToHome(tab.id, provider);
+    if (!projectName) {
+      effectiveNewChat = false;
+    }
+  }
+
+  const response = await sendToTabWithAutoInject(tab.id, provider, {
+    type: "DELEGATE_START_ASK",
+    provider,
+    prompt,
+    newChat: effectiveNewChat,
+    projectName,
+    attachments,
+  });
+
+  if (response?.status === "needs_user_action") {
+    await flagUserAction(tab.id);
+  }
+
+  return {
+    ...response,
+    provider,
+    tabId: tab.id,
+  };
+}
+
+async function handlePollStateRequest({ provider, beforeCount = 0 }) {
+  if (!PROVIDERS[provider]) {
+    return { ok: false, provider, done: false, isGenerating: false, text: "", meta: {}, reason: `Unsupported provider: ${provider}` };
+  }
+  const tab = await findExistingProviderTab(provider);
+  if (!tab?.id) {
+    return { ok: false, provider, done: false, isGenerating: false, text: "", meta: {}, reason: `No open tab for ${provider}.` };
+  }
+  const response = await sendToTabWithAutoInject(tab.id, provider, {
+    type: "DELEGATE_POLL_STATE",
+    provider,
+    beforeCount,
+  });
+  if (response?.hasChallenge || response?.status === "needs_user_action") {
+    await flagUserAction(tab.id);
+  }
+  return { ...response, provider };
+}
+
+async function handleGetLastResponseRequest({ provider }) {
+  if (!PROVIDERS[provider]) {
+    return { ok: false, provider, text: "", meta: {}, reason: `Unsupported provider: ${provider}` };
+  }
+  const tab = await findExistingProviderTab(provider);
+  if (!tab?.id) {
+    return { ok: false, provider, text: "", meta: {}, reason: `No open tab for ${provider}.` };
+  }
+  const response = await sendToTabWithAutoInject(tab.id, provider, {
+    type: "DELEGATE_GET_LAST_RESPONSE",
+    provider,
+  });
+  return { ...response, provider };
+}
+
+async function handleControlRequest({ provider, command, mode, enabled = true, projectName }) {
+  if (!PROVIDERS[provider]) {
+    return { ok: false, provider, reason: `Unsupported provider: ${provider}` };
+  }
+
+  if (command === "focus") {
+    const tab = await ensurePinnedProviderTab(provider, true);
+    return {
+      ok: Boolean(tab?.id),
+      provider,
+      command,
+      tabId: tab?.id ?? null,
+      url: tab?.url ?? null,
+    };
+  }
+
+  if (command === "ensure") {
+    const tab = await ensurePinnedProviderTab(provider, false);
+    return {
+      ok: Boolean(tab?.id),
+      provider,
+      command,
+      tabId: tab?.id ?? null,
+      url: tab?.url ?? null,
+      pinned: Boolean(tab?.pinned),
+    };
+  }
+
+  const tab = await ensurePinnedProviderTab(provider, false);
+  if (!tab?.id) {
+    return { ok: false, provider, command, reason: `Could not locate pinned tab for ${provider}.` };
+  }
+
+  const response = await sendToTabWithAutoInject(tab.id, provider, {
+    type: "DELEGATE_CONTROL",
+    provider,
+    command,
+    mode,
+    enabled,
+    projectName,
+  });
+  return { ...response, provider, command };
+}
+
+async function handleChatsRequest({ provider, action, chatId, lastN = 6, projectName }) {
+  if (!PROVIDERS[provider]) {
+    return { ok: false, provider, reason: `Unsupported provider: ${provider}` };
+  }
+  const tab = await ensurePinnedProviderTab(provider, false);
+  if (!tab?.id) {
+    return { ok: false, provider, action, reason: `Could not locate pinned tab for ${provider}.` };
+  }
+  const response = await sendToTabWithAutoInject(tab.id, provider, {
+    type: "DELEGATE_CHATS",
+    provider,
+    action,
+    chatId,
+    lastN,
+    projectName,
+  });
+  return { ...response, provider, action };
 }
 
 // Lifecycle listeners

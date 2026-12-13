@@ -16,11 +16,16 @@
     return rect.width > 0 && rect.height > 0;
   }
 
-  function queryFirst(selectors, root = document) {
+  function queryFirst(selectors, root = document, requireVisible = true) {
     for (const selector of selectors) {
-      const matches = root.querySelectorAll(selector);
+      let matches;
+      try {
+        matches = root.querySelectorAll(selector);
+      } catch {
+        continue;
+      }
       for (const el of matches) {
-        if (isVisible(el)) return el;
+        if (!requireVisible || isVisible(el)) return el;
       }
     }
     return null;
@@ -28,10 +33,47 @@
 
   function queryAllMatching(selectors, root = document) {
     for (const selector of selectors) {
-      const list = Array.from(root.querySelectorAll(selector)).filter((el) => isVisible(el));
+      let list;
+      try {
+        list = Array.from(root.querySelectorAll(selector)).filter((el) => isVisible(el));
+      } catch {
+        continue;
+      }
       if (list.length > 0) return list;
     }
     return [];
+  }
+
+  async function waitForSelector(selectors, timeoutMs = 8000, intervalMs = 200) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const el = queryFirst(selectors);
+      if (el) return el;
+      await sleep(intervalMs);
+    }
+    return null;
+  }
+
+  function findButtonByKeywords(keywords, root = document) {
+    const lower = keywords.map((k) => k.toLowerCase());
+    const btns = Array.from(
+      root.querySelectorAll('button, [role="button"], [role="menuitem"], [role="option"], a')
+    );
+    return (
+      btns.find((btn) => {
+        if (!isVisible(btn)) return false;
+        const label = (
+          (btn.getAttribute("aria-label") || "") +
+          " " +
+          (btn.getAttribute("title") || "") +
+          " " +
+          (btn.textContent || "")
+        )
+          .toLowerCase()
+          .trim();
+        return lower.some((k) => label.includes(k));
+      }) || null
+    );
   }
 
   function detectVerificationChallenge() {
@@ -41,7 +83,7 @@
       'iframe[src*="hcaptcha"]',
       "#cf-turnstile",
       ".cf-turnstile",
-      '[data-sitekey]',
+      "[data-sitekey]",
     ];
     for (const sel of captchaSelectors) {
       const el = document.querySelector(sel);
@@ -54,6 +96,67 @@
       return "Cloudflare verification page detected.";
     }
     return null;
+  }
+
+  async function attachFilesToInput(
+    attachments,
+    inputSelectors = ['input[type="file"]'],
+    triggerKeywords = ["upload", "attach", "add file", "lampirkan", "unggah"]
+  ) {
+    if (!Array.isArray(attachments) || attachments.length === 0) {
+      return { ok: true, attachedCount: 0 };
+    }
+
+    // File inputs are often hidden (display:none), so requireVisible = false
+    let fileInput = queryFirst(inputSelectors, document, false);
+
+    if (!fileInput) {
+      const triggerBtn = findButtonByKeywords(triggerKeywords);
+      if (triggerBtn) {
+        triggerBtn.click();
+        await sleep(450);
+        fileInput = queryFirst(inputSelectors, document, false);
+      }
+    }
+
+    if (!fileInput) {
+      return {
+        ok: false,
+        reason:
+          'Could not find <input type="file"> on the page. Try attach_mode="inline" for text files.',
+      };
+    }
+
+    try {
+      const dt = new DataTransfer();
+      for (const att of attachments) {
+        const cleanBase64 = att.base64.includes(",")
+          ? att.base64.split(",")[1]
+          : att.base64;
+        const binaryStr = atob(cleanBase64);
+        const bytes = new Uint8Array(binaryStr.length);
+        for (let i = 0; i < binaryStr.length; i++) {
+          bytes[i] = binaryStr.charCodeAt(i);
+        }
+        const file = new File([bytes], att.name || "attachment.txt", {
+          type: att.mimeType || "application/octet-stream",
+        });
+        dt.items.add(file);
+      }
+
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event("input", { bubbles: true }));
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+
+      // Brief wait for UI to register uploaded attachment preview
+      await sleep(900);
+      return { ok: true, attachedCount: dt.files.length };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `File attachment failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   }
 
   function domToMarkdown(root) {
@@ -70,7 +173,6 @@
       const el = node;
       const tag = el.tagName.toLowerCase();
 
-      // Skip UI chrome buttons / copy toolbars / hidden nodes
       if (
         tag === "button" ||
         tag === "svg" ||
@@ -183,6 +285,34 @@
       .trim();
   }
 
+  function buildLastResponsePayload(responseNodes, isGen, extractor = domToMarkdown) {
+    const count = responseNodes.length;
+    if (count === 0) {
+      return {
+        ok: true,
+        text: "",
+        meta: {
+          isGenerating: isGen,
+          charCount: 0,
+          hasCodeBlock: false,
+          responseCount: 0,
+        },
+      };
+    }
+    const lastNode = responseNodes[count - 1];
+    const markdown = extractor(lastNode);
+    return {
+      ok: true,
+      text: markdown,
+      meta: {
+        isGenerating: isGen,
+        charCount: markdown.length,
+        hasCodeBlock: /```/.test(markdown) || Boolean(lastNode.querySelector("pre, code")),
+        responseCount: count,
+      },
+    };
+  }
+
   async function waitForStableResponse({
     getText,
     isGenerating,
@@ -242,8 +372,12 @@
     isVisible,
     queryFirst,
     queryAllMatching,
+    waitForSelector,
+    findButtonByKeywords,
     detectVerificationChallenge,
+    attachFilesToInput,
     domToMarkdown,
+    buildLastResponsePayload,
     waitForStableResponse,
   };
 })();

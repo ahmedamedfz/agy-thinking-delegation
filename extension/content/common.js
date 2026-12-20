@@ -316,6 +316,7 @@
   async function waitForStableResponse({
     getText,
     isGenerating,
+    detectPause = null,
     timeoutMs = 120_000,
     stableWindowMs = 1800,
     pollIntervalMs = 350,
@@ -329,6 +330,18 @@
       const challenge = detectVerificationChallenge();
       if (challenge) {
         return { ok: false, status: "needs_user_action", reason: challenge };
+      }
+
+      if (typeof detectPause === "function") {
+        const pauseReason = detectPause();
+        if (pauseReason) {
+          return {
+            ok: false,
+            status: "needs_user_action",
+            taskCheckpoint: true,
+            reason: pauseReason,
+          };
+        }
       }
 
       const currentText = (getText() || "").trim();

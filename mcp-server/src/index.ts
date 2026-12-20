@@ -59,6 +59,37 @@ function deriveProjectName(projectName?: string, workspaceRoot?: string): string
   return undefined;
 }
 
+function resolveGeminiDispatchOptions(options: {
+  prompt: string;
+  provider?: Provider;
+  newChat?: boolean;
+  geminiMode?: "preserve" | "task" | "chat";
+  autoTaskForWorkspace?: boolean;
+  workspaceRoot?: string;
+}): {
+  prompt: string;
+  geminiMode: "preserve" | "task" | "chat";
+} {
+  const {
+    prompt,
+    newChat = true,
+    geminiMode = "preserve",
+    autoTaskForWorkspace = true,
+    workspaceRoot,
+  } = options;
+  const cleanRoot = workspaceRoot?.trim();
+  if (!cleanRoot) {
+    return { prompt, geminiMode };
+  }
+  const effectiveMode =
+    autoTaskForWorkspace && newChat && geminiMode === "preserve"
+      ? "task"
+      : geminiMode;
+  const header = `[Local Workspace Directory on this machine: ${cleanRoot}]`;
+  const finalPrompt = prompt.includes(cleanRoot) ? prompt : `${header}\n\n${prompt}`;
+  return { prompt: finalPrompt, geminiMode: effectiveMode };
+}
+
 async function preparePromptAndAttachments(options: {
   prompt: string;
   filePaths?: string[];
@@ -87,7 +118,7 @@ async function preparePromptAndAttachments(options: {
 
 const server = new McpServer({
   name: "thinking-delegation-bridge",
-  version: "0.4.1",
+  version: "0.4.2",
 });
 
 // ============================================================================
@@ -111,9 +142,9 @@ server.tool(
       .optional()
       .describe("Control command (required when action='control')."),
     mode: z
-      .enum(["deepthink", "web_search", "thinking", "deep_research", "fast"])
+      .enum(["deepthink", "web_search", "thinking", "deep_research", "fast", "task", "chat"])
       .optional()
-      .describe("UI mode name when action='control' and command='set_mode'."),
+      .describe("UI mode name when action='control' and command='set_mode' (supports Gemini 'task' and 'chat' surface modes)."),
     enabled: z
       .boolean()
       .optional()
@@ -418,7 +449,27 @@ server.tool(
       .boolean()
       .optional()
       .default(true)
-      .describe("Start a fresh chat inside the reused pinned tab (default true)."),
+      .describe("Start a fresh chat/task inside the reused pinned tab (default true; pass false to continue an ongoing PM/consultant/researcher thread)."),
+    gemini_mode: z
+      .enum(["preserve", "task", "chat"])
+      .optional()
+      .default("preserve")
+      .describe("Gemini surface mode: 'preserve' (keep current tab mode, default), 'task' (Gemini Task mode for PM/consultant/researcher workflows), or 'chat' (standard Chat mode)."),
+    gemini_model: z
+      .string()
+      .optional()
+      .default("neon")
+      .describe("Preferred Gemini model name (default 'neon'). Best-effort selection with honest modelStatus reporting."),
+    gemini_reasoning: z
+      .string()
+      .optional()
+      .default("highest")
+      .describe("Preferred Gemini reasoning/thinking tier (default 'highest')."),
+    auto_task_for_workspace: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe("When workspace_root is provided and gemini_mode='preserve', automatically use Gemini Task mode and prepend the exact local directory path."),
     project_name: z
       .string()
       .optional()
@@ -460,6 +511,10 @@ server.tool(
     include_draft,
     prompt,
     new_chat,
+    gemini_mode,
+    gemini_model,
+    gemini_reasoning,
+    auto_task_for_workspace,
     project_name,
     file_paths,
     attach_mode,
@@ -467,12 +522,20 @@ server.tool(
     extract_format,
     timeout_seconds,
   }) => {
+    const dispatch = resolveGeminiDispatchOptions({
+      prompt,
+      provider,
+      newChat: new_chat,
+      geminiMode: gemini_mode,
+      autoTaskForWorkspace: auto_task_for_workspace,
+      workspaceRoot: workspace_root,
+    });
     let finalPrompt: string;
     let attachments: AttachmentPayload[];
     let fileBytesOffloaded = 0;
     try {
       const prepared = await preparePromptAndAttachments({
-        prompt,
+        prompt: dispatch.prompt,
         filePaths: file_paths,
         attachMode: attach_mode,
         workspaceRoot: workspace_root,
@@ -504,6 +567,10 @@ server.tool(
             prompt: finalPrompt,
             newChat: new_chat,
             projectName: resolvedProject,
+            geminiMode: dispatch.geminiMode,
+            geminiModel: gemini_model,
+            geminiReasoning: gemini_reasoning,
+            workspaceRoot: workspace_root,
             timeoutMs: timeout_seconds * 1000,
             attachments,
           })
@@ -552,6 +619,10 @@ server.tool(
         prompt: finalPrompt,
         newChat: true,
         projectName: resolvedProject,
+        geminiMode: dispatch.geminiMode,
+        geminiModel: gemini_model,
+        geminiReasoning: gemini_reasoning,
+        workspaceRoot: workspace_root,
         timeoutMs: timeout_seconds * 1000,
         attachments,
       });
@@ -595,6 +666,10 @@ server.tool(
         prompt: reviewPrompt,
         newChat: true,
         projectName: resolvedProject,
+        geminiMode: dispatch.geminiMode,
+        geminiModel: gemini_model,
+        geminiReasoning: gemini_reasoning,
+        workspaceRoot: workspace_root,
         timeoutMs: timeout_seconds * 1000,
       });
 
@@ -637,6 +712,10 @@ server.tool(
       prompt: finalPrompt,
       newChat: new_chat,
       projectName: resolvedProject,
+      geminiMode: dispatch.geminiMode,
+      geminiModel: gemini_model,
+      geminiReasoning: gemini_reasoning,
+      workspaceRoot: workspace_root,
       timeoutMs: timeout_seconds * 1000,
       attachments,
     });
@@ -692,7 +771,9 @@ server.tool(
       content: [
         {
           type: "text",
-          text: `Failed to get response from ${provider}: ${result.reason ?? "Unknown error"}`,
+          text:
+            `Failed to get response from ${provider}: ${result.reason ?? "Unknown error"}` +
+            (result.debug ? `\n\nDebug: ${JSON.stringify(result.debug)}` : ""),
         },
       ],
     };
@@ -704,11 +785,11 @@ server.tool(
 // ============================================================================
 server.tool(
   "web_ai_job",
-  "Run long-duration async web AI jobs ('start', 'poll', 'cancel') OR perform zero-token-pass-through delegated file editing ('edit_files' with atomic SEARCH/REPLACE + .agy-backups/ backup, and 'rollback_edit').",
+  "Run long-duration async web AI jobs ('start', 'wait' for event-driven push with no polling/timers, 'poll', 'cancel') OR perform zero-token-pass-through delegated file editing ('edit_files' with atomic SEARCH/REPLACE + .agy-backups/ backup, and 'rollback_edit').",
   {
     action: z
-      .enum(["start", "poll", "cancel", "edit_files", "rollback_edit"])
-      .describe("Action: 'start'/'poll'/'cancel' for async jobs, 'edit_files' for delegated file editing, or 'rollback_edit' to restore a backup."),
+      .enum(["start", "wait", "poll", "cancel", "edit_files", "rollback_edit"])
+      .describe("Action: 'start'/'wait'/'poll'/'cancel' for async jobs ('wait' blocks on extension push event with zero timers/polling), 'edit_files' for delegated file editing, or 'rollback_edit' to restore a backup."),
     provider: z
       .enum(["gemini", "deepseek"])
       .optional()
@@ -748,7 +829,27 @@ server.tool(
       .boolean()
       .optional()
       .default(true)
-      .describe("Start a fresh chat for 'start' or 'edit_files' (default true)."),
+      .describe("Start a fresh chat/task for 'start' or 'edit_files' (default true; pass false to continue an ongoing Gemini Task/PM thread)."),
+    gemini_mode: z
+      .enum(["preserve", "task", "chat"])
+      .optional()
+      .default("preserve")
+      .describe("Gemini surface mode for 'start': 'preserve' (default), 'task' (Gemini Task mode), or 'chat'."),
+    gemini_model: z
+      .string()
+      .optional()
+      .default("neon")
+      .describe("Preferred Gemini model name (default 'neon')."),
+    gemini_reasoning: z
+      .string()
+      .optional()
+      .default("highest")
+      .describe("Preferred Gemini reasoning/thinking tier (default 'highest')."),
+    auto_task_for_workspace: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe("When workspace_root is set and gemini_mode='preserve', automatically use Gemini Task mode with workspace directory context."),
     project_name: z
       .string()
       .optional()
@@ -795,6 +896,10 @@ server.tool(
     allow_create,
     backup_id,
     new_chat,
+    gemini_mode,
+    gemini_model,
+    gemini_reasoning,
+    auto_task_for_workspace,
     project_name,
     file_paths,
     attach_mode,
@@ -956,8 +1061,17 @@ server.tool(
         };
       }
       try {
-        const { finalPrompt, attachments, fileBytesOffloaded } = await preparePromptAndAttachments({
+        const dispatch = resolveGeminiDispatchOptions({
           prompt,
+          provider,
+          newChat: new_chat,
+          geminiMode: gemini_mode,
+          autoTaskForWorkspace: auto_task_for_workspace,
+          workspaceRoot: workspace_root,
+        });
+        const newJobId = `job_${randomUUID().slice(0, 10)}`;
+        const { finalPrompt, attachments, fileBytesOffloaded } = await preparePromptAndAttachments({
+          prompt: dispatch.prompt,
           filePaths: file_paths,
           attachMode: attach_mode,
           workspaceRoot: workspace_root,
@@ -967,6 +1081,12 @@ server.tool(
           prompt: finalPrompt,
           newChat: new_chat,
           projectName: deriveProjectName(project_name, workspace_root),
+          geminiMode: dispatch.geminiMode,
+          geminiModel: gemini_model,
+          geminiReasoning: gemini_reasoning,
+          workspaceRoot: workspace_root,
+          jobId: newJobId,
+          watchTimeoutMs: timeout_seconds * 1000,
           attachments,
         });
         if (!startRes.ok) {
@@ -975,12 +1095,22 @@ server.tool(
             content: [
               {
                 type: "text",
-                text: `Failed to start async job on ${provider}: ${startRes.reason ?? "Unknown error"}`,
+                text: JSON.stringify(
+                  {
+                    ok: false,
+                    provider,
+                    status: startRes.status ?? "error",
+                    reason: startRes.reason ?? "Unknown error",
+                    modelStatus: startRes.modelStatus,
+                    debug: startRes.debug,
+                  },
+                  null,
+                  2
+                ),
               },
             ],
           };
         }
-        const newJobId = `job_${randomUUID().slice(0, 10)}`;
         activeJobs.set(newJobId, {
           jobId: newJobId,
           provider,
@@ -1001,6 +1131,10 @@ server.tool(
                   job_id: newJobId,
                   provider,
                   status: "running",
+                  geminiMode: startRes.geminiMode ?? dispatch.geminiMode,
+                  watching: Boolean(startRes.watching),
+                  modelStatus: startRes.modelStatus,
+                  folderLink: startRes.folderLink,
                 },
                 null,
                 2
@@ -1040,6 +1174,7 @@ server.tool(
 
     if (action === "cancel") {
       try {
+        await bridge.cancelJob(job.provider, job_id);
         await bridge.control({ provider: job.provider, command: "stop" });
       } catch {
         // Best-effort stop
@@ -1055,13 +1190,109 @@ server.tool(
       };
     }
 
+    if (action === "wait") {
+      try {
+        const ev = await bridge.waitForJobEvent(job_id, timeout_seconds * 1000);
+        const elapsedMs = Date.now() - job.startedAt;
+        const elapsedSeconds = Math.round(elapsedMs / 1000);
+
+        if (ev.status === "needs_user_action") {
+          job.status = "needs_user_action";
+          metrics.record({
+            tool: "web_ai_job:wait",
+            provider: job.provider,
+            status: "needs_user_action",
+            durationMs: elapsedMs,
+            promptChars: job.promptChars,
+            fileBytesOffloaded: job.fileBytesOffloaded,
+          });
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ok: false,
+                    job_id,
+                    provider: job.provider,
+                    status: "needs_user_action",
+                    taskCheckpoint: Boolean(ev.taskCheckpoint),
+                    geminiMode: ev.geminiMode,
+                    reason: ev.reason ?? "Human verification or task approval required in Chrome.",
+                    elapsedSeconds,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
+
+        if (ev.status === "completed" && ev.text) {
+          job.status = "completed";
+          job.lastText = ev.text;
+          metrics.record({
+            tool: "web_ai_job:wait",
+            provider: job.provider,
+            status: "completed",
+            durationMs: elapsedMs,
+            promptChars: job.promptChars,
+            responseChars: ev.text.length,
+            fileBytesOffloaded: job.fileBytesOffloaded,
+          });
+          const formatted = extractResponseFormat(ev.text, job.extractFormat);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `## Completed Job ${job_id} (${job.provider}, ${elapsedSeconds}s, auto-pushed)\n\n${formatted}`,
+              },
+            ],
+          };
+        }
+
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: false,
+                  job_id,
+                  provider: job.provider,
+                  status: ev.status,
+                  reason: ev.reason ?? "Job ended without response text.",
+                  elapsedSeconds,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `web_ai_job(wait) failed: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
+    }
+
     // action === "poll"
     try {
       const poll = await bridge.pollState(job.provider, job.beforeCount);
       const elapsedMs = Date.now() - job.startedAt;
       const elapsedSeconds = Math.round(elapsedMs / 1000);
 
-      if (poll.hasChallenge || poll.status === "needs_user_action") {
+      if (poll.hasChallenge || poll.taskCheckpoint || poll.status === "needs_user_action") {
         job.status = "needs_user_action";
         metrics.record({
           tool: "web_ai_job:async",
@@ -1082,7 +1313,9 @@ server.tool(
                   job_id,
                   provider: job.provider,
                   status: "needs_user_action",
-                  reason: poll.reason ?? "Human verification required in Chrome.",
+                  taskCheckpoint: Boolean(poll.taskCheckpoint),
+                  geminiMode: poll.geminiMode,
+                  reason: poll.reason ?? "Human verification or task approval required in Chrome.",
                   elapsedSeconds,
                 },
                 null,
@@ -1164,7 +1397,7 @@ async function main() {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error(`[thinking-delegation-bridge] MCP stdio server ready (v0.4.1, 4 unified tools)`);
+  console.error(`[thinking-delegation-bridge] MCP stdio server ready (v0.4.2, 4 unified tools)`);
 }
 
 process.on("SIGINT", () => {

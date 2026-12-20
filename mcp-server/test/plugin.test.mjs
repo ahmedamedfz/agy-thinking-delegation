@@ -162,7 +162,7 @@ test("file-broker parses 4-backtick fenced HTML CREATE_FILE and fallback fenced 
   assert.match(parsed2[0].content, /Fallback/);
 });
 
-test("MCP stdio server exposes exactly 4 unified tools in v0.4.1", async () => {
+test("MCP stdio server exposes exactly 4 unified tools in v0.4.2", async () => {
   const serverPath = path.resolve("dist/index.js");
   const child = spawn(process.execPath, [serverPath], {
     env: { ...process.env, BRIDGE_PORT: "47998" },
@@ -210,7 +210,7 @@ test("MCP stdio server exposes exactly 4 unified tools in v0.4.1", async () => {
       },
     });
     const initRes = await waitForId(1);
-    assert.equal(initRes.result.serverInfo.version, "0.4.1");
+    assert.equal(initRes.result.serverInfo.version, "0.4.2");
 
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
@@ -223,6 +223,27 @@ test("MCP stdio server exposes exactly 4 unified tools in v0.4.1", async () => {
       "web_ai_job",
       "web_ai_status",
     ]);
+
+    const byName = Object.fromEntries(listRes.result.tools.map((t) => [t.name, t]));
+    assert.ok(byName.web_ai_status.inputSchema.properties.mode.enum.includes("task"));
+    assert.ok(byName.web_ai_status.inputSchema.properties.mode.enum.includes("chat"));
+    assert.deepEqual(byName.ask_web_ai.inputSchema.properties.gemini_mode.enum, [
+      "preserve",
+      "task",
+      "chat",
+    ]);
+    assert.deepEqual(byName.web_ai_job.inputSchema.properties.gemini_mode.enum, [
+      "preserve",
+      "task",
+      "chat",
+    ]);
+    assert.ok(byName.web_ai_job.inputSchema.properties.action.enum.includes("wait"));
+    assert.equal(byName.ask_web_ai.inputSchema.properties.gemini_model.default, "neon");
+    assert.equal(byName.ask_web_ai.inputSchema.properties.gemini_reasoning.default, "highest");
+    assert.equal(byName.ask_web_ai.inputSchema.properties.auto_task_for_workspace.default, true);
+    assert.equal(byName.web_ai_job.inputSchema.properties.gemini_model.default, "neon");
+    assert.equal(byName.web_ai_job.inputSchema.properties.gemini_reasoning.default, "highest");
+    assert.equal(byName.web_ai_job.inputSchema.properties.auto_task_for_workspace.default, true);
 
     send({
       jsonrpc: "2.0",

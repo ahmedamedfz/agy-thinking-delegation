@@ -1,6 +1,6 @@
 {
   "name": "agy-thinking-delegation-mcp",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Local MCP server and WebSocket bridge for delegating prompts to pinned Gemini and DeepSeek web tabs.",
   "type": "module",
   "main": "dist/index.js",

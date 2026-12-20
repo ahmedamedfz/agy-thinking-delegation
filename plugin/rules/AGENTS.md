@@ -1,0 +1,8 @@
+# Thinking Delegation Plugin Routing
+
+The `thinking-delegation` plugin is installed globally and bridges pinned **Gemini** (Chat/Notebook & **Task mode**) and **DeepSeek** Chrome tabs through the `thinking-delegation_thinking-delegation-bridge` MCP server (4 tools: `web_ai_status`, `web_ai_chats`, `ask_web_ai`, `web_ai_job`), the `thinking-delegation` skill, and the `thinking-delegator` agent.
+
+- When the user asks to delegate planning/PM review, consultancy, research, second opinions, parallel comparison, cross-critique, Gemini Task mode runs, or zero-token file reading/editing, either invoke the `thinking-delegator` agent or call the `thinking-delegation_thinking-delegation-bridge` MCP tools directly (following the `thinking-delegation` skill).
+- Use **zero-timer auto-push**: invoke the `thinking-delegator` subagent via `invoke_subagent` when you want to continue working locally and be woken up automatically with the result, or call `ask_web_ai` / `web_ai_job(action="wait")` (which block on the extension's `MutationObserver` WebSocket push event—never set manual timers or polling loops).
+- Pass `workspace_root` whenever working inside a code folder so Gemini automatically switches to Task mode with the exact local directory context (`auto_task_for_workspace: true` default), and keep defaults `gemini_model: "neon"` + `gemini_reasoning: "highest"` (report `modelStatus` honestly). Use `new_chat: false` when continuing an active PM/consultant thread.
+- Never fabricate delegated results if the Chrome Extension is disconnected, and never bypass login, CAPTCHA, or Task confirmation checkpoints (`taskCheckpoint: true` / `needs_user_action`)—report them honestly for the user to complete in Chrome.

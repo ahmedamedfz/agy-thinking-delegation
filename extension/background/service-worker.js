@@ -156,6 +156,9 @@ async function handleBridgeMessage(socket, raw) {
       case "start_ask":
         payload = await handleStartAskRequest(msg.payload);
         break;
+      case "cancel_job":
+        payload = await handleCancelJobRequest(msg.payload);
+        break;
       case "poll_state":
         payload = await handlePollStateRequest(msg.payload);
         break;
@@ -351,7 +354,7 @@ async function navigateTabToHome(tabId, providerKey) {
   await new Promise((r) => setTimeout(r, 1200));
 }
 
-function shouldNavigateHomeForNewChat(tab, providerKey, projectName) {
+function shouldNavigateHomeForNewChat(tab, providerKey, projectName, geminiMode = "preserve") {
   const url = tab?.url || "";
   if (providerKey === "deepseek") {
     // Always navigate to https://chat.deepseek.com/ if currently inside an existing chat thread
@@ -365,6 +368,16 @@ function shouldNavigateHomeForNewChat(tab, providerKey, projectName) {
   if (providerKey === "gemini") {
     try {
       const parsed = new URL(url);
+      const isTaskUrl =
+        parsed.pathname.toLowerCase().startsWith("/task") ||
+        parsed.pathname.toLowerCase().includes("/tasks") ||
+        parsed.searchParams.get("mode")?.toLowerCase() === "task" ||
+        parsed.hash.toLowerCase().includes("task");
+
+      // Preserve Gemini Task mode when explicitly requested or when already on a Task URL
+      if (geminiMode === "task" || (geminiMode === "preserve" && isTaskUrl)) {
+        return false;
+      }
       // If stuck on /notebooks/create (unfinished creation screen), always return to /app first
       if (parsed.pathname.includes("/notebooks/create") || parsed.pathname.includes("/notebook/create")) {
         return true;
@@ -391,6 +404,11 @@ async function handleAskRequest({
   prompt,
   newChat = true,
   projectName,
+  geminiMode = "preserve",
+  geminiModel = "neon",
+  geminiReasoning = "highest",
+  workspaceRoot,
+  jobId,
   timeoutMs = 120_000,
   attachments = [],
 }) {
@@ -414,7 +432,7 @@ async function handleAskRequest({
   }
 
   let effectiveNewChat = newChat;
-  if (newChat && shouldNavigateHomeForNewChat(tab, provider, projectName)) {
+  if (newChat && shouldNavigateHomeForNewChat(tab, provider, projectName, geminiMode)) {
     await navigateTabToHome(tab.id, provider);
     // For DeepSeek or Gemini without a projectName, navigating to homeUrl already guarantees a fresh chat
     if (!projectName) {
@@ -428,6 +446,11 @@ async function handleAskRequest({
     prompt,
     newChat: effectiveNewChat,
     projectName,
+    geminiMode,
+    geminiModel,
+    geminiReasoning,
+    workspaceRoot,
+    jobId,
     timeoutMs,
     attachments,
   });
@@ -448,6 +471,12 @@ async function handleStartAskRequest({
   prompt,
   newChat = true,
   projectName,
+  geminiMode = "preserve",
+  geminiModel = "neon",
+  geminiReasoning = "highest",
+  workspaceRoot,
+  jobId,
+  watchTimeoutMs = 600_000,
   attachments = [],
 }) {
   if (!PROVIDERS[provider]) {
@@ -460,7 +489,7 @@ async function handleStartAskRequest({
   }
 
   let effectiveNewChat = newChat;
-  if (newChat && shouldNavigateHomeForNewChat(tab, provider, projectName)) {
+  if (newChat && shouldNavigateHomeForNewChat(tab, provider, projectName, geminiMode)) {
     await navigateTabToHome(tab.id, provider);
     if (!projectName) {
       effectiveNewChat = false;
@@ -473,6 +502,12 @@ async function handleStartAskRequest({
     prompt,
     newChat: effectiveNewChat,
     projectName,
+    geminiMode,
+    geminiModel,
+    geminiReasoning,
+    workspaceRoot,
+    jobId,
+    watchTimeoutMs,
     attachments,
   });
 
@@ -485,6 +520,21 @@ async function handleStartAskRequest({
     provider,
     tabId: tab.id,
   };
+}
+
+async function handleCancelJobRequest({ provider, jobId }) {
+  if (!PROVIDERS[provider]) {
+    return { ok: false, provider, reason: `Unsupported provider: ${provider}` };
+  }
+  const tab = await findExistingProviderTab(provider);
+  if (!tab?.id) {
+    return { ok: true, cancelled: false, note: `No open tab for ${provider}.` };
+  }
+  return await sendToTabWithAutoInject(tab.id, provider, {
+    type: "DELEGATE_CANCEL_JOB",
+    provider,
+    jobId,
+  });
 }
 
 async function handlePollStateRequest({ provider, beforeCount = 0 }) {
@@ -500,7 +550,7 @@ async function handlePollStateRequest({ provider, beforeCount = 0 }) {
     provider,
     beforeCount,
   });
-  if (response?.hasChallenge || response?.status === "needs_user_action") {
+  if (response?.hasChallenge || response?.taskCheckpoint || response?.status === "needs_user_action") {
     await flagUserAction(tab.id);
   }
   return { ...response, provider };
@@ -562,6 +612,9 @@ async function handleControlRequest({ provider, command, mode, enabled = true, p
     enabled,
     projectName,
   });
+  if (response?.status === "needs_user_action") {
+    await flagUserAction(tab.id);
+  }
   return { ...response, provider, command };
 }
 
@@ -609,10 +662,25 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
-// Messages from Popup UI
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+// Messages from Popup UI & Content-Script Job Events
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
+      if (message.type === "JOB_EVENT") {
+        if ((message.status === "needs_user_action" || message.taskCheckpoint) && sender?.tab?.id) {
+          await flagUserAction(sender.tab.id);
+        }
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          await connectWebSocket();
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "job_event", payload: message }));
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
       if (message.type === "POPUP_GET_STATE") {
         const stored = await chrome.storage.local.get([
           "wsPort",

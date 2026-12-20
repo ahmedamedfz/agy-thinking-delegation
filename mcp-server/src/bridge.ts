@@ -4,6 +4,7 @@ import type { IncomingMessage } from "node:http";
 import type { AttachmentPayload } from "./file-broker.js";
 
 export type Provider = "gemini" | "deepseek";
+export type GeminiSurfaceMode = "preserve" | "task" | "chat";
 export type ControlCommand =
   | "focus"
   | "ensure"
@@ -18,8 +19,41 @@ export interface AskOptions {
   prompt: string;
   newChat?: boolean;
   projectName?: string;
+  geminiMode?: GeminiSurfaceMode;
+  geminiModel?: string;
+  geminiReasoning?: string;
+  workspaceRoot?: string;
+  jobId?: string;
+  watchTimeoutMs?: number;
   timeoutMs?: number;
   attachments?: AttachmentPayload[];
+}
+
+export interface ModelStatus {
+  ok?: boolean;
+  requestedModel?: string | null;
+  requestedReasoning?: string | null;
+  appliedModel?: boolean;
+  appliedReasoning?: boolean;
+  note?: string;
+}
+
+export interface FolderLinkStatus {
+  path: string;
+  linked: boolean;
+  note?: string;
+}
+
+export interface JobEventPayload {
+  jobId: string;
+  provider: Provider;
+  status: "completed" | "needs_user_action" | "timeout" | "error";
+  hasChallenge?: boolean;
+  taskCheckpoint?: boolean;
+  geminiMode?: "task" | "chat" | "unknown";
+  text?: string;
+  reason?: string;
+  durationMs?: number;
 }
 
 export interface NotebookStatus {
@@ -36,10 +70,15 @@ export interface AskResult {
   provider: Provider;
   text?: string;
   status?: "completed" | "needs_user_action" | "error" | "timeout";
+  taskCheckpoint?: boolean;
+  geminiMode?: "task" | "chat" | "unknown";
   reason?: string;
   tabId?: number;
   durationMs?: number;
+  modelStatus?: ModelStatus | null;
+  folderLink?: FolderLinkStatus | null;
   notebookStatus?: NotebookStatus | null;
+  debug?: Record<string, unknown>;
 }
 
 export interface StartAskResult {
@@ -48,9 +87,15 @@ export interface StartAskResult {
   accepted?: boolean;
   beforeCount?: number;
   status?: string;
+  taskCheckpoint?: boolean;
+  geminiMode?: "task" | "chat" | "unknown";
+  watching?: boolean;
   reason?: string;
   tabId?: number;
+  modelStatus?: ModelStatus | null;
+  folderLink?: FolderLinkStatus | null;
   notebookStatus?: NotebookStatus | null;
+  debug?: Record<string, unknown>;
 }
 
 export interface ResponseMeta {
@@ -58,12 +103,15 @@ export interface ResponseMeta {
   charCount: number;
   hasCodeBlock: boolean;
   responseCount: number;
+  geminiMode?: "task" | "chat" | "unknown";
 }
 
 export interface PollStateResult {
   ok: boolean;
   provider: Provider;
   hasChallenge?: boolean;
+  taskCheckpoint?: boolean;
+  geminiMode?: "task" | "chat" | "unknown";
   status?: string;
   reason?: string;
   done: boolean;
@@ -118,7 +166,7 @@ interface PendingRequest {
 }
 
 interface IncomingBridgeMessage {
-  type: "hello" | "pong" | "response" | "error";
+  type: "hello" | "pong" | "response" | "error" | "job_event";
   id?: string;
   extensionVersion?: string;
   payload?: unknown;
@@ -130,6 +178,8 @@ export class ExtensionBridge {
   private client: WebSocket | null = null;
   private extensionVersion: string | null = null;
   private pending = new Map<string, PendingRequest>();
+  private jobWaiters = new Map<string, PendingRequest>();
+  private jobEvents = new Map<string, JobEventPayload>();
   private readonly port: number;
   private readonly allowNonExtensionOrigin: boolean;
 
@@ -231,6 +281,20 @@ export class ExtensionBridge {
       return;
     }
 
+    if (msg.type === "job_event" && msg.payload && typeof msg.payload === "object") {
+      const ev = msg.payload as JobEventPayload;
+      if (ev.jobId) {
+        this.jobEvents.set(ev.jobId, ev);
+        const waiter = this.jobWaiters.get(ev.jobId);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          this.jobWaiters.delete(ev.jobId);
+          waiter.resolve(ev);
+        }
+      }
+      return;
+    }
+
     if ((msg.type === "response" || msg.type === "error") && msg.id) {
       const req = this.pending.get(msg.id);
       if (!req) return;
@@ -250,6 +314,49 @@ export class ExtensionBridge {
       req.reject(err);
       this.pending.delete(id);
     }
+    for (const [jobId, waiter] of this.jobWaiters.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+      this.jobWaiters.delete(jobId);
+    }
+  }
+
+  waitForJobEvent(jobId: string, timeoutMs = 300_000): Promise<JobEventPayload> {
+    const cached = this.jobEvents.get(jobId);
+    if (cached) {
+      this.jobEvents.delete(jobId);
+      return Promise.resolve(cached);
+    }
+    return new Promise<JobEventPayload>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.jobWaiters.delete(jobId);
+        reject(new Error(`Timed out waiting for pushed result on job "${jobId}" after ${Math.round(timeoutMs / 1000)}s.`));
+      }, timeoutMs);
+
+      this.jobWaiters.set(jobId, {
+        resolve: (v) => {
+          this.jobEvents.delete(jobId);
+          resolve(v as JobEventPayload);
+        },
+        reject,
+        timer,
+      });
+    });
+  }
+
+  async cancelJob(provider: Provider, jobId: string): Promise<Record<string, unknown>> {
+    this.jobEvents.delete(jobId);
+    const waiter = this.jobWaiters.get(jobId);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this.jobWaiters.delete(jobId);
+      waiter.reject(new Error("Job cancelled."));
+    }
+    return await this.sendRequest<Record<string, unknown>>(
+      "cancel_job",
+      { provider, jobId },
+      10_000
+    );
   }
 
   isConnected(): boolean {
@@ -335,6 +442,57 @@ export class ExtensionBridge {
   async ask(options: AskOptions): Promise<AskResult> {
     const start = Date.now();
     const timeoutMs = options.timeoutMs ?? 120_000;
+    const jobId = options.jobId ?? `ask_${randomUUID().slice(0, 10)}`;
+
+    // Prefer event-driven startAsk + WebSocket push on Gemini so MV3 SW idle never drops a >30s callback
+    if (options.provider === "gemini") {
+      try {
+        const started = await this.startAsk({
+          ...options,
+          jobId,
+          watchTimeoutMs: timeoutMs,
+        });
+        if (!started.ok) {
+          return {
+            ok: false,
+            provider: options.provider,
+            status: (started.status as AskResult["status"]) ?? "error",
+            taskCheckpoint: started.taskCheckpoint,
+            geminiMode: started.geminiMode,
+            modelStatus: started.modelStatus,
+            folderLink: started.folderLink,
+            notebookStatus: started.notebookStatus,
+            reason: started.reason,
+            debug: started.debug,
+            durationMs: Date.now() - start,
+          };
+        }
+        const ev = await this.waitForJobEvent(jobId, timeoutMs + 10_000);
+        return {
+          ok: ev.status === "completed",
+          provider: options.provider,
+          text: ev.text,
+          status: ev.status,
+          taskCheckpoint: ev.taskCheckpoint,
+          geminiMode: ev.geminiMode ?? started.geminiMode,
+          reason: ev.reason,
+          tabId: started.tabId,
+          modelStatus: started.modelStatus,
+          folderLink: started.folderLink,
+          notebookStatus: started.notebookStatus,
+          durationMs: Date.now() - start,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          provider: options.provider,
+          status: "error",
+          reason: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - start,
+        };
+      }
+    }
+
     try {
       const result = await this.sendRequest<AskResult>(
         "ask",
@@ -343,6 +501,10 @@ export class ExtensionBridge {
           prompt: options.prompt,
           newChat: options.newChat ?? true,
           projectName: options.projectName,
+          geminiMode: options.geminiMode ?? "preserve",
+          geminiModel: options.geminiModel,
+          geminiReasoning: options.geminiReasoning,
+          workspaceRoot: options.workspaceRoot,
           timeoutMs,
           attachments: options.attachments ?? [],
         },
@@ -408,6 +570,12 @@ export class ExtensionBridge {
         prompt: options.prompt,
         newChat: options.newChat ?? true,
         projectName: options.projectName,
+        geminiMode: options.geminiMode ?? "preserve",
+        geminiModel: options.geminiModel ?? "neon",
+        geminiReasoning: options.geminiReasoning ?? "highest",
+        workspaceRoot: options.workspaceRoot,
+        jobId: options.jobId,
+        watchTimeoutMs: options.watchTimeoutMs ?? 600_000,
         attachments: options.attachments ?? [],
       },
       30_000

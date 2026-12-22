@@ -1,39 +1,39 @@
 # Agy Thinking Delegation
 
-**Agy Thinking Delegation** (`v0.4.2`) adalah paket lengkap **Antigravity Plugin + Local MCP Server + Chrome Extension (Manifest V3)** untuk mendelegasikan riset, brainstorming, *second opinion*, hingga pembacaan dan pengeditan file (*zero-token-pass-through*) ke tab web **Gemini** (`gemini.google.com`) dan **DeepSeek** (`chat.deepseek.com`) yang sudah login dan di-pin di browser utamamu.
+**Agy Thinking Delegation** (`v0.4.2`) is a complete **Antigravity Plugin + Local MCP Server + Chrome Extension (Manifest V3)** bundle for delegating research, brainstorming, *second opinions*, and sandboxed file reading/editing (*zero-token-pass-through*) to your logged-in, pinned **Gemini** (`gemini.google.com`) and **DeepSeek** (`chat.deepseek.com`) web tabs in your primary browser.
 
-Dengan arsitektur ini, Antigravity berperan sebagai **orkestrator hemat token**: prompt dan konteks file besar diproses langsung oleh Web AI di browser, sementara Antigravity hanya menerima jawaban Markdown akhir atau ringkasan diff yang ringkas.
-
----
-
-## Fitur Utama
-
-- **4 Unified MCP Tools**: Seluruh kapabilitas diringkas ke 4 tool utama (`web_ai_status`, `web_ai_chats`, `ask_web_ai`, `web_ai_job`) agar mudah ditemukan dan selalu aktif di Antigravity.
-- **Hemat Token (Zero-Token-Pass-Through)**:
-  - Hanya teks Markdown jawaban akhir yang dikembalikan (tanpa screenshot, tanpa HTML mentah, dan blok *thinking* DeepSeek disaring otomatis).
-  - Fitur `file_paths` dan `edit_files` membaca serta menulis file langsung antara disk lokal dan Web AI melalui MCP server tanpa membanjiri context window Antigravity.
-- **Single, Parallel & Cross-Critique**: Kirim prompt ke satu provider, bandingkan Gemini & DeepSeek secara paralel, atau jalankan *cross-critique* 2 tahap (`drafter` -> `critic`) di sisi MCP server sehingga hanya hasil tinjauan akhir yang kembali.
-- **Gemini Task Mode (PM / Konsultan / Researcher)**: Mendukung mode **Task** dan **Chat** pada Gemini (`gemini_mode: "preserve" | "task" | "chat"`), mempertahankan sesi `/task` saat membuat tugas baru, mendeteksi indikator progres Task mode, jendela stabilitas lebih panjang (`4500ms`) untuk alur multi-langkah, serta deteksi aman checkpoint konfirmasi (*Take control* / *Ambil alih* / *Approve* / *Confirm* → `needs_user_action`).
-- **Auto-Push Tanpa Timer & Polling (`job_event`)**: Content script memantau penyelesaian respons dengan `MutationObserver` dan langsung mendorong hasil ke MCP server lewat WebSocket (`web_ai_job(action="wait")` & `ask_web_ai` pada Gemini), sehingga AGY tidak perlu membuat timer atau loop polling dan tidak terkena timeout callback MV3 >30 detik.
-- **Default Gemini `Neon` + Penalaran Tertinggi (`Tingkat penalaran: Tinggi`)**: Secara default meminta `gemini_model: "neon"` dan `gemini_reasoning: "highest"` (termasuk ekspansi accordion *Tingkat penalaran* / *Reasoning level* pada UI `?hl=id`), dengan pelaporan `modelStatus` yang jujur.
-- **Workspace Directory → Task Mode Otomatis**: Saat `workspace_root` diberikan bersama `new_chat: true` (`auto_task_for_workspace: true`), otomatis memilih mode **Task** dan menyisipkan header `[Local Workspace Directory on this machine: <path>]` (saat `new_chat: false`, header tetap disertakan tanpa memaksa klik toggle tersembunyi). Status `folderLink` dilaporkan jujur karena sandbox browser tidak dapat auto-mount folder macOS tanpa pemilihan manual di UI.
-- **Project-Scoped Gemini Notebooks**: Otomatis mengelompokkan percakapan Gemini Chat mode ke dalam Notebook sesuai nama proyek (`project_name` / `workspace_root`).
-- **Dedicated `thinking-delegator` Agent & Routing Rule**: Bundel plugin menyertakan `agents/thinking-delegator.md` dan `rules/AGENTS.md` agar Antigravity dapat mendelegasikan peran PM, konsultan, dan researcher dengan mudah (serta membangunkan parent agent otomatis saat memakai `invoke_subagent`).
-- **Async Long-Running Jobs**: Mendukung tugas berdurasi panjang (mis. Gemini Deep Research atau DeepThink) dengan mekanisme `start` -> `poll` -> `cancel`.
-- **Safe File Editing & Rollback**: Setiap edit file oleh Web AI divalidasi secara atomik, dibatasi ke `workspace_root` (file rahasia diblokir), dibackup otomatis ke `.agy-backups/<backupId>/`, dan dapat di-rollback kapan saja.
-- **1 Tab Pinned per Provider & Human-in-the-Loop**: Menggunakan ulang tab yang di-pin agar sesi login terjaga. Jika terjadi logout atau CAPTCHA/verifikasi, ekstensi akan berhenti dengan aman dan memfokuskan tab untuk diselesaikan manual oleh pengguna.
-- **Telemetri Sesi**: Melacak jumlah permintaan, tingkat keberhasilan, latensi, dan estimasi token orkestrator yang berhasil dihemat.
+With this architecture, Antigravity acts as a **token-efficient orchestrator**: prompts and large file contexts are processed directly by the Web AI in Chrome, while Antigravity receives only the final Markdown response or a compact diff summary.
 
 ---
 
-## Arsitektur
+## Key Features
+
+- **4 Unified MCP Tools**: All capabilities are consolidated into 4 core tools (`web_ai_status`, `web_ai_chats`, `ask_web_ai`, `web_ai_job`) so they stay discoverable and always active in Antigravity.
+- **Token-Efficient (Zero-Token-Pass-Through)**:
+  - Only final Markdown response text is returned (no screenshots, no raw HTML, and DeepSeek *thinking* blocks are stripped automatically).
+  - `file_paths` and `edit_files` read and write files directly between local disk and the Web AI through the MCP server without inflating Antigravity's context window.
+- **Single, Parallel & Cross-Critique**: Query a single provider, compare Gemini & DeepSeek in parallel, or run a 2-stage *cross-critique* (`drafter` -> `critic`) inside the MCP server so only the final reviewed output returns.
+- **Gemini Task Mode (PM / Consultant / Researcher)**: Supports both **Task** and **Chat** modes on Gemini (`gemini_mode: "preserve" | "task" | "chat"`), preserves `/task` sessions when starting a new task, detects Task-mode progress indicators, uses a longer stability window (`4500ms`) for multi-step workflows, and safely detects human confirmation checkpoints (*Take control* / *Ambil alih* / *Approve* / *Confirm* → `needs_user_action`).
+- **Auto-Push Without Timers or Polling (`job_event`)**: The content script monitors response completion with a `MutationObserver` and pushes results straight to the MCP server over WebSocket (`web_ai_job(action="wait")` & `ask_web_ai` on Gemini), so AGY never needs manual timers or polling loops and avoids MV3 >30s callback timeouts.
+- **Default Gemini `Neon` + Highest Reasoning (`Tingkat penalaran: Tinggi`)**: Requests `gemini_model: "neon"` and `gemini_reasoning: "highest"` by default (including expanding the *Tingkat penalaran* / *Reasoning level* accordion on the `?hl=id` UI), with honest `modelStatus` reporting.
+- **Automatic Workspace Directory → Task Mode**: When `workspace_root` is provided with `new_chat: true` (`auto_task_for_workspace: true`), automatically selects **Task** mode and prepends `[Local Workspace Directory on this machine: <path>]` (when `new_chat: false`, the header is still included without forcing a click on a hidden toggle). `folderLink` is reported honestly because the browser sandbox cannot auto-mount local macOS folders without manual UI selection.
+- **Project-Scoped Gemini Notebooks**: Automatically groups Gemini Chat-mode conversations into a Notebook matching the project name (`project_name` / `workspace_root`).
+- **Dedicated `thinking-delegator` Agent & Routing Rule**: The plugin bundle includes `agents/thinking-delegator.md` and `rules/AGENTS.md` so Antigravity can easily delegate PM, consultant, and researcher roles (and automatically wake up the parent agent when invoked via `invoke_subagent`).
+- **Async Long-Running Jobs**: Supports long-running tasks (e.g. Gemini Deep Research or DeepThink) via `start` -> `wait` / `poll` -> `cancel`.
+- **Safe File Editing & Rollback**: Every edit proposed by a Web AI is validated atomically, sandboxed to `workspace_root` (secret files are blocked), backed up automatically to `.agy-backups/<backupId>/`, and can be rolled back at any time.
+- **1 Pinned Tab per Provider & Human-in-the-Loop**: Reuses pinned tabs to keep login sessions intact. If a session logs out or hits a CAPTCHA/verification prompt, the extension pauses safely and focuses the tab for manual completion.
+- **Session Telemetry**: Tracks request counts, success rate, latency, and estimated orchestrator tokens saved.
+
+---
+
+## Architecture
 
 ```text
 Antigravity (Agy)
   └── MCP stdio: thinking-delegation-bridge (mcp-server/)
         ├── File Broker (sandboxed disk I/O + .agy-backups/)
         ├── Metrics Tracker (latency & offloaded token telemetry)
-        └── WebSocket lokal: ws://127.0.0.1:47891
+        └── Local WebSocket: ws://127.0.0.1:47891
               └── Chrome Extension MV3 (extension/)
                     ├── Pinned Tab: https://gemini.google.com
                     └── Pinned Tab: https://chat.deepseek.com
@@ -41,7 +41,7 @@ Antigravity (Agy)
 
 ---
 
-## Struktur Direktori
+## Directory Structure
 
 ```text
 agy-thinking-delegation/
@@ -49,47 +49,47 @@ agy-thinking-delegation/
 │   ├── manifest.json
 │   ├── background/             # WebSocket client & tab orchestration
 │   ├── content/                # Shared DOM helpers & modular adapters (gemini.js, deepseek.js)
-│   └── popup/                  # UI status koneksi, Open & Pin, dan Quick Test
+│   └── popup/                  # Connection status UI, Open & Pin, and Quick Test
 ├── mcp-server/                 # Local MCP Server + WebSocket bridge (TypeScript/Node.js)
 │   ├── src/
-│   │   ├── index.ts            # Definisi 4 MCP tools & handler
-│   │   ├── bridge.ts           # WebSocket server & request lifecycle
+│   │   ├── index.ts            # 4 MCP tool definitions & handlers
+│   │   ├── bridge.ts           # WebSocket server & request/event lifecycle
 │   │   ├── file-broker.ts      # Sandboxed file reader, SEARCH/REPLACE editor & rollback
-│   │   └── metrics.ts          # Telemetri sesi & estimasi token
+│   │   └── metrics.ts          # Session telemetry & token estimation
 │   └── test/                   # Unit tests (node --test)
-└── plugin/                     # Bundle Plugin Antigravity
+└── plugin/                     # Antigravity Plugin Bundle
     ├── plugin.json
-    ├── mcp_config.json         # Konfigurasi MCP server untuk Antigravity
+    ├── mcp_config.json         # MCP server configuration for Antigravity
     ├── agents/
-    │   └── thinking-delegator.md # Agent khusus delegasi PM/konsultan/researcher
+    │   └── thinking-delegator.md # Dedicated PM/consultant/researcher delegation agent
     ├── rules/
-    │   └── AGENTS.md           # Rule routing otomatis always-on
+    │   └── AGENTS.md           # Always-on routing rule
     └── skills/
         └── thinking-delegation/
-            └── SKILL.md        # Panduan skill untuk Antigravity
+            └── SKILL.md        # Skill instructions for Antigravity
 ```
 
 ---
 
-## Prasyarat
+## Prerequisites
 
-- **Node.js** versi `20+` dan `npm`
-- **Google Chrome** (atau browser berbasis Chromium seperti Edge/Brave)
-- Akun aktif yang sudah login di [Gemini](https://gemini.google.com) dan/atau [DeepSeek](https://chat.deepseek.com)
+- **Node.js** `20+` and `npm`
+- **Google Chrome** (or a Chromium-based browser such as Edge/Brave)
+- Active, signed-in accounts on [Gemini](https://gemini.google.com) and/or [DeepSeek](https://chat.deepseek.com)
 - **Google Antigravity** (IDE/CLI)
 
 ---
 
-## Instruksi Instalasi
+## Installation
 
-### 1. Clone Repository
+### 1. Clone the Repository
 
 ```bash
 git clone https://github.com/ahmedamedfz/agy-thinking-delegation.git
 cd agy-thinking-delegation
 ```
 
-### 2. Build & Test MCP Server
+### 2. Build & Test the MCP Server
 
 ```powershell
 cd mcp-server
@@ -98,11 +98,11 @@ npm run build
 npm test
 ```
 
-Pastikan semua unit test lulus (`pass`) dan folder `mcp-server/dist/` berhasil terbentuk.
+Verify that all unit tests pass (`pass`) and `mcp-server/dist/` is generated.
 
-### 3. Pasang Plugin ke Antigravity
+### 3. Install the Plugin into Antigravity
 
-Salin isi folder `plugin/` ke direktori plugin lokal Antigravity:
+Copy the contents of `plugin/` into your local Antigravity plugins directory:
 
 - **Windows (PowerShell):**
   ```powershell
@@ -116,7 +116,7 @@ Salin isi folder `plugin/` ke direktori plugin lokal Antigravity:
   cp -r ./plugin/* ~/.gemini/config/plugins/thinking-delegation/
   ```
 
-Setelah disalin, buka file `mcp_config.json` di dalam folder plugin tersebut (`~/.gemini/config/plugins/thinking-delegation/mcp_config.json`) dan sesuaikan path absolut menuju `mcp-server/dist/index.js` di komputermu:
+Then open `~/.gemini/config/plugins/thinking-delegation/mcp_config.json` and update the absolute path to `mcp-server/dist/index.js` on your machine:
 
 ```json
 {
@@ -124,7 +124,7 @@ Setelah disalin, buka file `mcp_config.json` di dalam folder plugin tersebut (`~
     "thinking-delegation-bridge": {
       "command": "node",
       "args": [
-        "/PATH/KE/agy-thinking-delegation/mcp-server/dist/index.js"
+        "/PATH/TO/agy-thinking-delegation/mcp-server/dist/index.js"
       ],
       "env": {
         "BRIDGE_PORT": "47891"
@@ -134,119 +134,119 @@ Setelah disalin, buka file `mcp_config.json` di dalam folder plugin tersebut (`~
 }
 ```
 
-> **Catatan Windows:** Gunakan forward slash (`/`) atau double backslash (`\\`) pada path JSON, misalnya `C:/Users/nama/agy-thinking-delegation/mcp-server/dist/index.js`.
+> **Windows note:** Use forward slashes (`/`) or double backslashes (`\\`) in JSON paths, e.g. `C:/Users/name/agy-thinking-delegation/mcp-server/dist/index.js`.
 
-Setelah itu, **restart atau reload Antigravity** (dan pastikan plugin **Thinking Delegation (Web AI Bridge)** aktif di Plugins Manager).
+Afterwards, **restart or reload Antigravity** (and confirm **Thinking Delegation (Web AI Bridge)** is enabled in the Plugins Manager).
 
-### 4. Pasang Chrome Extension (Load Unpacked)
+### 4. Install the Chrome Extension (Load Unpacked)
 
-1. Buka `chrome://extensions` di Chrome/Edge.
-2. Aktifkan **Developer mode** di pojok kanan atas.
-3. Klik **Load unpacked** lalu pilih folder `extension/` dari repository ini.
-4. Pin ikon **Agy Thinking Delegation** ke toolbar browser agar mudah dipantau.
+1. Open `chrome://extensions` in Chrome/Edge.
+2. Enable **Developer mode** in the top-right corner.
+3. Click **Load unpacked** and select this repository's `extension/` folder.
+4. Pin the **Agy Thinking Delegation** icon to your browser toolbar for easy monitoring.
 
-### 5. Siapkan Pinned Tabs & Login
+### 5. Set Up Pinned Tabs & Sign In
 
-1. Klik ikon ekstensi **Agy Thinking Delegation** di toolbar Chrome.
-2. Pastikan indikator status menunjukkan **Connected** (menandakan ekstensi sudah tersambung ke MCP server yang dijalankan Antigravity).
-3. Klik **Open & Pin** untuk **Gemini** dan **DeepSeek**.
-4. Login secara manual ke akun Gemini dan DeepSeek di kedua tab tersebut jika belum login.
-
----
-
-## Cara Penggunaan
-
-### Pengujian Cepat via Popup Ekstensi
-
-Di popup ekstensi Chrome, kamu bisa langsung menggunakan bagian **Quick Test** untuk memastikan pengiriman prompt dan pengambilan jawaban dari tab Gemini maupun DeepSeek berjalan normal.
-
-### Contoh Penggunaan di Chat Antigravity
-
-Setelah plugin dan ekstensi terhubung, kamu cukup memberi instruksi natural di Antigravity:
-
-1. **Cek Status Bridge & Kesiapan Tab**
-   > *"Cek status web AI bridge dan pastikan tab Gemini serta DeepSeek siap dipakai."*
-
-2. **Tanya Satu Provider (Second Opinion / Riset)**
-   > *"Tanya DeepSeek pendapatnya tentang arsitektur state management berikut..."*
-
-3. **Perbandingan Paralel (Gemini vs DeepSeek)**
-   > *"Bandingkan pendapat Gemini dan DeepSeek secara paralel mengenai tradeoff PostgreSQL vs SQLite untuk aplikasi lokal."*
-
-4. **Cross-Critique (Draft + Review Otomatis)**
-   > *"Gunakan cross-critique: minta DeepSeek membuat rancangan skema API, lalu minta Gemini mengkritisi dan menyempurnakannya."*
-
-5. **Analisis & Edit File Tanpa Membebani Token Antigravity**
-   > *"Delegasikan ke Gemini untuk membaca `src/app.ts` dan tambahkan validasi input menggunakan zero-token file editing (dry run dulu)."*
-
-6. **Rollback Perubahan File**
-   > *"Rollback edit terakhir dengan backup ID `<backup_id>`."*
-
-7. **Tugas Riset Panjang (Async Job)**
-   > *"Aktifkan mode Deep Research di Gemini lalu jalankan async job untuk meriset perbandingan library WebSocket Node.js."*
+1. Click the **Agy Thinking Delegation** icon in the Chrome toolbar.
+2. Confirm the status indicator shows **Connected** (meaning the extension is connected to the MCP server launched by Antigravity).
+3. Click **Open & Pin** for **Gemini** and **DeepSeek**.
+4. Sign in manually to your Gemini and DeepSeek accounts in both tabs if not already logged in.
 
 ---
 
-## Referensi 4 MCP Tools
+## Usage
 
-| Tool | Fungsi Utama | Aksi / Mode Penting |
+### Quick Test via Extension Popup
+
+Inside the Chrome extension popup, you can use **Quick Test** to confirm prompt submission and response extraction work on both Gemini and DeepSeek tabs.
+
+### Example Prompts in Antigravity Chat
+
+Once the plugin and extension are connected, use natural language in Antigravity:
+
+1. **Check Bridge Status & Tab Readiness**
+   > *"Check web AI bridge status and verify the Gemini and DeepSeek tabs are ready."*
+
+2. **Query a Single Provider (Second Opinion / Research)**
+   > *"Ask DeepSeek for its opinion on this state management architecture..."*
+
+3. **Parallel Comparison (Gemini vs DeepSeek)**
+   > *"Compare Gemini and DeepSeek in parallel on PostgreSQL vs SQLite tradeoffs for a local app."*
+
+4. **Cross-Critique (Draft + Automated Review)**
+   > *"Use cross-critique: ask DeepSeek to draft the API schema, then have Gemini critique and refine it."*
+
+5. **Zero-Token File Analysis & Editing**
+   > *"Delegate to Gemini to read `src/app.ts` and add input validation using zero-token file editing (dry run first)."*
+
+6. **Rollback File Changes**
+   > *"Rollback the last delegated edit with backup ID `<backup_id>`."*
+
+7. **Long-Running Research Task (Async Job)**
+   > *"Enable Deep Research mode on Gemini and start an async job to compare Node.js WebSocket libraries."*
+
+---
+
+## 4 MCP Tools Reference
+
+| Tool | Primary Purpose | Key Actions / Options |
 | :--- | :--- | :--- |
-| **`web_ai_status`** | Cek koneksi WebSocket, kontrol tab browser, dan metrik telemetri | `action`: `"status"`, `"control"` (`focus`, `ensure`, `stop`, `reset`, `set_mode`, `health`), `"metrics"` (`summary`, `recent`, `reset`) |
-| **`web_ai_chats`** | Kelola percakapan, Gemini Notebooks, dan pemulihan jawaban | `action`: `"new_chat"` (dengan `project_name`), `"list"`, `"switch"`, `"history"`, `"last_response"` (`markdown`, `code`, `json`, `meta`) |
-| **`ask_web_ai`** | Kirim prompt sinkron (auto-push pada Gemini) dengan dukungan lampiran file | `mode`: `"single"`, `"parallel"`, `"cross_critique"`; opsi `gemini_mode` (`preserve` / `task` / `chat`), `gemini_model` (default `"neon"`), `gemini_reasoning` (default `"highest"`), `auto_task_for_workspace` (default `true`), `new_chat` (`false` untuk lanjut thread PM/konsultan), `file_paths`, `attach_mode` (`inline` / `upload`), `extract_format` |
-| **`web_ai_job`** | Jalankan tugas asinkron panjang (event-driven push) & edit file langsung ke disk | `action`: `"start"` (mendukung `gemini_mode`, `gemini_model`, `gemini_reasoning`, `auto_task_for_workspace`), `"wait"` (blocking push tanpa timer/polling), `"poll"`, `"cancel"`, `"edit_files"` (`dry_run`, `allow_create`), `"rollback_edit"` |
+| **`web_ai_status`** | Check WebSocket connection, control browser tabs, and inspect telemetry | `action`: `"status"`, `"control"` (`focus`, `ensure`, `stop`, `reset`, `set_mode`, `health`), `"metrics"` (`summary`, `recent`, `reset`) |
+| **`web_ai_chats`** | Manage conversations, Gemini Notebooks, and response recovery | `action`: `"new_chat"` (with `project_name`), `"list"`, `"switch"`, `"history"`, `"last_response"` (`markdown`, `code`, `json`, `meta`) |
+| **`ask_web_ai`** | Send synchronous prompts (auto-push on Gemini) with optional file attachments | `mode`: `"single"`, `"parallel"`, `"cross_critique"`; options: `gemini_mode` (`preserve` / `task` / `chat`), `gemini_model` (default `"neon"`), `gemini_reasoning` (default `"highest"`), `auto_task_for_workspace` (default `true`), `new_chat` (`false` to continue a PM/consultant thread), `file_paths`, `attach_mode` (`inline` / `upload`), `extract_format` |
+| **`web_ai_job`** | Run long-running async jobs (event-driven push) & edit files directly on disk | `action`: `"start"` (supports `gemini_mode`, `gemini_model`, `gemini_reasoning`, `auto_task_for_workspace`), `"wait"` (blocking push with no timers/polling), `"poll"`, `"cancel"`, `"edit_files"` (`dry_run`, `allow_create`), `"rollback_edit"` |
 
-### Mode UI yang Didukung (`set_mode`)
+### Supported UI Modes (`set_mode`)
 - **DeepSeek:** `deepthink`, `web_search`
 - **Gemini:** `task`, `chat`, `thinking`, `deep_research`, `fast`
 
 ---
 
-## Keamanan & Batasan
+## Security & Limitations
 
-- **Workspace Sandbox:** Pembacaan (`file_paths`) dan pengeditan (`edit_files`) dibatasi hanya pada file di dalam `workspace_root`.
-- **Blokir File Rahasia:** File sensitif seperti `.env`, private key, dan file kredensial otomatis diblokir agar tidak pernah terkirim ke Web AI.
-- **Backup Otomatis:** Setiap perubahan via `edit_files` menyimpan salinan file asli di `.agy-backups/<backupId>/` (sudah masuk `.gitignore`).
-- **Tanpa Bypass CAPTCHA/Login:** Jika sesi berakhir atau muncul verifikasi manusia, tool mengembalikan status `needs_user_action` dan meminta pengguna menyelesaikannya secara manual di browser.
+- **Workspace Sandbox:** Both reading (`file_paths`) and editing (`edit_files`) are restricted strictly to files inside `workspace_root`.
+- **Secret File Blocking:** Sensitive files such as `.env`, private keys, and credential files are blocked automatically so they are never sent to a Web AI.
+- **Automatic Backups:** Every change via `edit_files` saves a copy of the original file under `.agy-backups/<backupId>/` (included in `.gitignore`).
+- **No CAPTCHA/Login Bypass:** If a session expires or a human verification challenge appears, the tool returns `needs_user_action` and asks the user to complete it manually in Chrome.
 
 ---
 
 ## Troubleshooting
 
-- **Status ekstensi `Disconnected`:**
-  - Pastikan Antigravity sedang terbuka dan plugin `thinking-delegation` sudah aktif.
-  - Pastikan `npm run build` sudah dijalankan di `mcp-server/` sehingga `mcp-server/dist/index.js` tersedia.
-  - Periksa path absolut di `~/.gemini/config/plugins/thinking-delegation/mcp_config.json`.
-- **Port `47891` bentrok:**
-  - Ubah `BRIDGE_PORT` di `mcp_config.json` dan sesuaikan port WebSocket pada ekstensi jika diperlukan.
-- **Request timeout padahal Web AI masih mengetik:**
-  - Jangan langsung mengirim ulang prompt. Minta Antigravity memulihkan jawaban terakhir via `web_ai_chats` dengan `action: "last_response"`.
-- **Adapter tidak menemukan input/tombol setelah update UI Gemini/DeepSeek:**
-  - Refresh tab Gemini/DeepSeek, atau reload ekstensi di `chrome://extensions`.
+- **Extension status shows `Disconnected`:**
+  - Verify Antigravity is running and the `thinking-delegation` plugin is enabled.
+  - Verify `npm run build` has been run in `mcp-server/` so `mcp-server/dist/index.js` exists.
+  - Double-check the absolute path in `~/.gemini/config/plugins/thinking-delegation/mcp_config.json`.
+- **Port `47891` is already in use:**
+  - Change `BRIDGE_PORT` in `mcp_config.json` and update the WebSocket port in the extension popup accordingly.
+- **Request timed out while the Web AI is still typing:**
+  - Do not immediately re-send the prompt. Recover the latest response using `web_ai_chats` with `action: "last_response"`.
+- **Adapter cannot find input/buttons after a Gemini/DeepSeek UI update:**
+  - Refresh the Gemini/DeepSeek tab, or reload the extension at `chrome://extensions`.
 
 ---
 
-## Catatan Gemini Desktop (`Gemini.app`)
+## Note on Gemini Desktop (`Gemini.app`)
 
-Pada macOS, `/Applications/Gemini.app` (`com.google.GeminiMacOS`) adalah aplikasi native Swift/AppKit (bukan Chrome/Electron WebView) tanpa API/CLI publik untuk komunikasi dua arah otomatis. Oleh karena itu, otomasi penuh (auto-send, auto-model, auto-push balik ke AGY, dan zero-token file broker) tetap menggunakan **Chrome Extension Bridge** ke tab `gemini.google.com`.
+On macOS, `/Applications/Gemini.app` (`com.google.GeminiMacOS`) is a native Swift/AppKit app (not a Chrome/Electron WebView) with no public API/CLI for automated two-way messaging. Therefore, full automation (auto-send, auto-model, auto-push back to AGY, and zero-token file brokering) continues to use the **Chrome Extension Bridge** targeting `gemini.google.com`.
 
 ---
 
 ## Changelog
 
 ### v0.4.2
-- **Gemini Task Mode & Agent Bundle**: Menambahkan dukungan mode `task`/`chat`, `detectTaskCheckpoint()` (*Take control* / approval → `needs_user_action`), jendela stabilitas `4500ms` untuk tugas multi-langkah, `plugin/agents/thinking-delegator.md`, dan `plugin/rules/AGENTS.md`.
-- **Event-Driven Auto-Push (`job_event`)**: Watcher `MutationObserver` di content script mendorong hasil selesai/checkpoint langsung ke MCP server via WebSocket (`ask_web_ai` dan `web_ai_job(action="wait")`), tanpa timer/polling manual.
-- **Default Gemini `Neon` + Reasoning Tertinggi**: `ensureModelAndReasoning()` menarget tombol header **`Gemini Neon`** dan memperluas accordion **`Tingkat penalaran`** untuk memilih **`Tinggi` (*Sangat menyeluruh*)**, dengan pelaporan `modelStatus` yang jujur.
-- **Workspace Directory → Task Mode**: `auto_task_for_workspace: true` mengaktifkan mode `task` saat `new_chat: true` dan menyisipkan header path direktori lokal tanpa memaksa klik toggle tersembunyi ketika `new_chat: false`.
-- **Perbaikan Submit UI `?hl=id`**: `fillInput()` menyertakan `beforeinput` + fallback `<p>` Quill dan memverifikasi hasil submit secara jujur beserta detail `debug`.
+- **Gemini Task Mode & Agent Bundle**: Added `task`/`chat` mode support, `detectTaskCheckpoint()` (*Take control* / approval → `needs_user_action`), a `4500ms` stability window for multi-step tasks, `plugin/agents/thinking-delegator.md`, and `plugin/rules/AGENTS.md`.
+- **Event-Driven Auto-Push (`job_event`)**: Added a `MutationObserver` watcher in the content script that pushes completion/checkpoint events straight to the MCP server over WebSocket (`ask_web_ai` and `web_ai_job(action="wait")`), removing manual timers and polling.
+- **Default Gemini `Neon` + Highest Reasoning**: `ensureModelAndReasoning()` targets the **`Gemini Neon`** header button and expands the **`Tingkat penalaran`** accordion to select **`Tinggi` (*Sangat menyeluruh*)**, reporting `modelStatus` honestly.
+- **Workspace Directory → Task Mode**: `auto_task_for_workspace: true` switches to `task` mode when `new_chat: true` and prepends the local workspace directory path header without forcing a click on a hidden toggle when `new_chat: false`.
+- **Submit Reliability Fix for `?hl=id` UI**: `fillInput()` dispatches `beforeinput` with a Quill `<p>` fallback and verifies submission honestly, returning `debug` metadata if submission fails.
 
 ---
 
-## Menambah Provider Lain (mis. ChatGPT / Claude)
+## Adding Other Providers (e.g. ChatGPT / Claude)
 
-Arsitektur ekstensi bersifat modular. Untuk menambah provider baru:
-1. Buat adapter DOM baru di `extension/content/adapters/<provider>.js`.
-2. Daftarkan `host_permissions` dan `content_scripts` di `extension/manifest.json`.
-3. Tambahkan konfigurasi provider di `PROVIDERS` pada `extension/background/service-worker.js`.
-4. Tambahkan enum provider baru di `mcp-server/src/index.ts`.
+The extension architecture is modular. To add a new provider:
+1. Create a new DOM adapter at `extension/content/adapters/<provider>.js`.
+2. Register `host_permissions` and `content_scripts` in `extension/manifest.json`.
+3. Add the provider configuration to `PROVIDERS` in `extension/background/service-worker.js`.
+4. Add the new provider enum value in `mcp-server/src/index.ts`.

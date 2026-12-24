@@ -340,6 +340,8 @@ export class AntigravityInvoker {
         };
       }
       conversationId = parsedId;
+      // Transition out of "queued" immediately so concurrent claim_incoming calls cannot steal this job.
+      this.broker.claimIncomingAntigravityJob(job.jobId);
     } catch (err) {
       const reason = `CreateConversation request failed: ${formatError(err, csrfToken)}`;
       this.broker.submitResult(job.jobId, { status: "error", reason });

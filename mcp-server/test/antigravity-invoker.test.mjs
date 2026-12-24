@@ -167,6 +167,58 @@ test("primary path (wait: false): returns running immediately with jobId, conver
   );
   assert.equal(calledUrls.length, 1);
   assert.match(calledUrls[0], /\/CreateConversation$/);
+  assert.equal(broker.getJob(res.jobId)?.status, "claimed");
+  assert.equal(broker.claimIncomingAntigravityJob(), null);
+});
+
+test("primary path marks job claimed after CreateConversation so concurrent claim_incoming cannot steal it", async () => {
+  const broker = new JobBroker();
+  broker.registerAntigravitySession({
+    sessionId: "ag-no-steal",
+    lsAddress: "127.0.0.1:49154",
+    csrfToken: "csrf-no-steal",
+  });
+
+  let createdJobId;
+  let midFlightClaim;
+  let midFlightStatus;
+
+  const fetchFn = async (url, init) => {
+    if (String(url).endsWith("/CreateConversation")) {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      createdJobId = body.prompt[0].text.match(/job_id="([^"]+)"/)?.[1];
+      return jsonResponse({ conversation: { id: "conv-no-steal-1" } });
+    }
+    // Check mid-flight while wait: true is active after CreateConversation succeeded.
+    midFlightStatus = broker.getJob(createdJobId)?.status;
+    midFlightClaim = broker.claimIncomingAntigravityJob();
+    broker.submitResult(createdJobId, {
+      status: "completed",
+      markdown: "single-execution",
+    });
+    return jsonResponse({
+      id: "conv-no-steal-1",
+      state: { runState: "RUN_STATE_RUNNING" },
+    });
+  };
+
+  const invoker = new AntigravityInvoker(broker, makeConfig(), {
+    fetchFn,
+    pollIntervalMs: 10,
+    gracePeriodMs: 50,
+  });
+
+  const res = await invoker.invoke({
+    prompt: "Must not be double-claimed",
+    wait: true,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.status, "completed");
+  assert.equal(res.text, "single-execution");
+  assert.equal(midFlightStatus, "claimed");
+  assert.equal(midFlightClaim, null);
+  assert.equal(broker.claimIncomingAntigravityJob(), null);
 });
 
 test("offline auto-launch: calls launchApp, waits for registration, and dispatches cleanly", async () => {

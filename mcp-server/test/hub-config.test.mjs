@@ -134,6 +134,7 @@ test("interpolateHeaders and loadHubConfig handle secrets safely and disable ser
 
     const result = await loadHubConfig(configPath, { PRESENT_SECRET: secretValue });
     assert.equal(result.usedDefaults, false);
+    assert.ok(result.interpolatedSecrets["good-remote"]?.includes(secretValue));
 
     const goodServer = result.config.downstreamServers["good-remote"];
     assert.equal(goodServer.enabled, true);

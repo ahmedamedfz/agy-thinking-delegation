@@ -102,6 +102,7 @@ export interface SubmitResultOutcome {
 export interface JobBrokerOptions {
   claimTimeoutMs?: number;
   resultTimeoutMs?: number;
+  maxSettledJobs?: number;
 }
 
 interface InternalSessionEntry extends AntigravitySession {
@@ -119,6 +120,7 @@ type JobWaiter = (job: BrokerJobRecord) => void;
 
 const DEFAULT_CLAIM_TIMEOUT_MS = 30_000;
 const DEFAULT_RESULT_TIMEOUT_MS = 600_000;
+const DEFAULT_MAX_SETTLED_JOBS = 200;
 
 const TERMINAL_STATUSES: ReadonlySet<BrokerJobStatus> = new Set<BrokerJobStatus>([
   "completed",
@@ -173,12 +175,14 @@ function normalizeWorkspacePath(workspaceRoot?: string): string | undefined {
 export class JobBroker {
   private readonly defaultClaimTimeoutMs: number;
   private readonly defaultResultTimeoutMs: number;
+  private readonly maxSettledJobs: number;
 
   private readonly jobs = new Map<string, BrokerJobRecord>();
   private readonly jobResultTimeouts = new Map<string, number>();
   private readonly claimTimers = new Map<string, NodeJS.Timeout>();
   private readonly resultTimers = new Map<string, NodeJS.Timeout>();
   private readonly waiters = new Map<string, Set<JobWaiter>>();
+  private readonly settledJobOrder: string[] = [];
 
   private triggerMutex: Promise<void> = Promise.resolve();
   private activeTriggerJobId: string | null = null;
@@ -194,6 +198,10 @@ export class JobBroker {
       options.claimTimeoutMs ?? DEFAULT_CLAIM_TIMEOUT_MS;
     this.defaultResultTimeoutMs =
       options.resultTimeoutMs ?? DEFAULT_RESULT_TIMEOUT_MS;
+    this.maxSettledJobs = Math.max(
+      0,
+      options.maxSettledJobs ?? DEFAULT_MAX_SETTLED_JOBS
+    );
   }
 
   /**
@@ -511,6 +519,15 @@ export class JobBroker {
     return { ok: true, status: "cancelled" };
   }
 
+  /** Attaches a conversationId to an existing job record. */
+  setConversationId(jobId: string, conversationId: string): void {
+    const job = this.jobs.get(jobId);
+    if (!job) {
+      return;
+    }
+    job.conversationId = conversationId;
+  }
+
   /** Returns a cloned snapshot of a job record, or `null` if unknown. */
   getJob(jobId: string): BrokerJobRecord | null {
     const job = this.jobs.get(jobId);
@@ -705,6 +722,7 @@ export class JobBroker {
 
     job.status = status;
     job.completedAt = new Date().toISOString();
+    job.attachments = [];
     if (extra.result !== undefined) {
       job.result = extra.result;
     }
@@ -726,6 +744,19 @@ export class JobBroker {
       const snapshot = cloneJob(job);
       for (const resolve of jobWaiters) {
         resolve(snapshot);
+      }
+    }
+
+    this.settledJobOrder.push(jobId);
+    this.pruneSettledJobs();
+  }
+
+  private pruneSettledJobs(): void {
+    while (this.settledJobOrder.length > this.maxSettledJobs) {
+      const oldestId = this.settledJobOrder.shift();
+      if (oldestId !== undefined) {
+        this.jobs.delete(oldestId);
+        this.jobResultTimeouts.delete(oldestId);
       }
     }
   }

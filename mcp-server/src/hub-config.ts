@@ -106,6 +106,7 @@ export interface LoadHubConfigResult {
   config: HubConfig;
   warnings: string[];
   usedDefaults: boolean;
+  interpolatedSecrets: Record<string, string[]>;
 }
 
 export interface HubConfigWatcher {
@@ -133,24 +134,44 @@ export function resolveHubPaths(baseDir?: string): HubPaths {
 export function interpolateHeaders(
   headers: Record<string, string>,
   env: NodeJS.ProcessEnv = process.env
-): { resolved: Record<string, string>; missingVars: string[] } {
+): {
+  resolved: Record<string, string>;
+  missingVars: string[];
+  interpolatedValues: string[];
+} {
   const resolved: Record<string, string> = {};
   const missingSet = new Set<string>();
+  const secretSet = new Set<string>();
 
   for (const [key, rawValue] of Object.entries(headers)) {
-    resolved[key] = rawValue.replace(ENV_VAR_PATTERN, (match, varName: string) => {
+    const resolvedValue = rawValue.replace(ENV_VAR_PATTERN, (match, varName: string) => {
       const value = env[varName];
       if (value === undefined) {
         missingSet.add(varName);
         return match;
       }
+      if (value.length > 0) {
+        secretSet.add(value);
+      }
       return value;
     });
+    resolved[key] = resolvedValue;
+    if (resolvedValue !== rawValue && resolvedValue.length >= 4) {
+      secretSet.add(resolvedValue);
+      const spaceIdx = resolvedValue.indexOf(" ");
+      if (spaceIdx > 0) {
+        const tokenPart = resolvedValue.slice(spaceIdx + 1).trim();
+        if (tokenPart.length >= 4) {
+          secretSet.add(tokenPart);
+        }
+      }
+    }
   }
 
   return {
     resolved,
     missingVars: Array.from(missingSet),
+    interpolatedValues: Array.from(secretSet),
   };
 }
 
@@ -159,6 +180,7 @@ function defaultResult(warnings: string[]): LoadHubConfigResult {
     config: structuredClone(DEFAULT_HUB_CONFIG),
     warnings,
     usedDefaults: true,
+    interpolatedSecrets: {},
   };
 }
 
@@ -200,10 +222,17 @@ export async function loadHubConfig(
 
   const config = parsed.data;
   const warnings: string[] = [];
+  const interpolatedSecrets: Record<string, string[]> = {};
 
   for (const [serverName, server] of Object.entries(config.downstreamServers)) {
     if ((server.transport === "http" || server.transport === "sse") && server.enabled) {
-      const { resolved, missingVars } = interpolateHeaders(server.headers, env);
+      const { resolved, missingVars, interpolatedValues } = interpolateHeaders(
+        server.headers,
+        env
+      );
+      if (interpolatedValues.length > 0) {
+        interpolatedSecrets[serverName] = interpolatedValues;
+      }
       if (missingVars.length > 0) {
         server.enabled = false;
         warnings.push(
@@ -219,6 +248,7 @@ export async function loadHubConfig(
     config,
     warnings,
     usedDefaults: false,
+    interpolatedSecrets,
   };
 }
 
@@ -289,7 +319,10 @@ export function watchHubConfig(
     timer = setTimeout(() => {
       if (closed) return;
       void loadHubConfig(configPath)
-        .then((result) => onReload(result))
+        .then((result) => {
+          if (closed) return;
+          return onReload(result);
+        })
         .catch(() => {
           // loadHubConfig handles expected config errors internally; ignore watcher callback errors.
         });

@@ -405,3 +405,59 @@ test("AntigravitySessionRegistry prefers exact workspaceRoot, falls back to most
   broker.unregisterAntigravitySession("sess-a");
   assert.equal(await broker.waitForAntigravitySession(30, "/tmp/ws-a"), null);
 });
+
+test("JobBroker clears attachments on terminal transition, prunes oldest settled jobs past maxSettledJobs, and persists setConversationId", async () => {
+  const broker = new JobBroker({
+    claimTimeoutMs: 500,
+    resultTimeoutMs: 5000,
+    maxSettledJobs: 3,
+  });
+
+  // Keep one non-terminal job to confirm pruning only evicts settled jobs.
+  const pendingJob = broker.createAntigravityJob({
+    prompt: "Still running",
+    attachments: [
+      {
+        name: "pending.txt",
+        mimeType: "text/plain",
+        base64: Buffer.from("keep-while-pending").toString("base64"),
+        bytes: 18,
+      },
+    ],
+  });
+  broker.setConversationId(pendingJob.jobId, "conv-pending-1");
+  assert.equal(broker.getJob(pendingJob.jobId)?.conversationId, "conv-pending-1");
+
+  const settledIds = [];
+  for (let i = 0; i < 5; i += 1) {
+    const job = broker.createAntigravityJob({
+      prompt: `Job ${i}`,
+      attachments: [
+        {
+          name: `file-${i}.bin`,
+          mimeType: "application/octet-stream",
+          base64: Buffer.from(`heavy-payload-${i}`).toString("base64"),
+          bytes: 15,
+        },
+      ],
+    });
+    settledIds.push(job.jobId);
+    broker.submitResult(job.jobId, {
+      status: "completed",
+      markdown: `result-${i}`,
+    });
+    const after = broker.getJob(job.jobId);
+    assert.ok(after);
+    assert.deepEqual(after.attachments, []);
+    assert.equal(after.result?.markdown, `result-${i}`);
+  }
+
+  // Oldest 2 settled jobs pruned; newest 3 settled jobs + pending job retained.
+  assert.equal(broker.getJob(settledIds[0]), null);
+  assert.equal(broker.getJob(settledIds[1]), null);
+  assert.equal(broker.getJob(settledIds[2])?.result?.markdown, "result-2");
+  assert.equal(broker.getJob(settledIds[3])?.result?.markdown, "result-3");
+  assert.equal(broker.getJob(settledIds[4])?.result?.markdown, "result-4");
+  assert.equal(broker.getJob(pendingJob.jobId)?.attachments.length, 1);
+  assert.equal(broker.getJob(pendingJob.jobId)?.conversationId, "conv-pending-1");
+});

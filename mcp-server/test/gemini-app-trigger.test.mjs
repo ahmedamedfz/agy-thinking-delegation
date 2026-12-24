@@ -7,6 +7,7 @@ import * as path from "node:path";
 import {
   GeminiAppTrigger,
   buildTriggerPrompt,
+  createDefaultExecRunner,
 } from "../dist/gemini-app-trigger.js";
 
 test("buildTriggerPrompt returns a single-line opaque job pointer", () => {
@@ -149,9 +150,16 @@ test('triggerMode "auto" saves clipboard, captures frontmost app, triggers Gemin
   assert.equal(calls[3].cmd, "osascript");
   const triggerScript = calls[3].args.join("\n");
   assert.match(triggerScript, /tell application "Gemini" to activate/);
-  assert.match(triggerScript, /keystroke "n" using command down/);
-  assert.match(triggerScript, /keystroke "v" using command down/);
-  assert.match(triggerScript, /key code 36/);
+  const guardIdx = triggerScript.indexOf(
+    'if not ((exists application process "Gemini") and (frontmost of application process "Gemini")) then error "Gemini did not become frontmost" number -1719'
+  );
+  const newChatIdx = triggerScript.indexOf('keystroke "n" using command down');
+  const pasteIdx = triggerScript.indexOf('keystroke "v" using command down');
+  const returnIdx = triggerScript.indexOf("key code 36");
+  assert.ok(guardIdx > 0, "Expected post-loop frontmost guard in AppleScript");
+  assert.ok(guardIdx < newChatIdx, "Frontmost guard must precede Cmd+N");
+  assert.ok(guardIdx < pasteIdx, "Frontmost guard must precede Cmd+V");
+  assert.ok(guardIdx < returnIdx, "Frontmost guard must precede Return");
 
   assert.equal(calls[4].cmd, "pbcopy");
   assert.equal(calls[4].input, originalClipboard);
@@ -349,4 +357,79 @@ test("isInstalled checks appPath on darwin and falls back to mdfind", async () =
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("frontmost guard failure maps to needs_user_action and restores clipboard", async () => {
+  const originalClipboard = "clipboard-before-focus-fail";
+  const calls = [];
+  const runner = async (cmd, args, input) => {
+    calls.push({ cmd, args, input });
+    if (cmd === "pbpaste") {
+      return { stdout: originalClipboard, stderr: "", code: 0 };
+    }
+    if (cmd === "osascript") {
+      if (args.join("\n").includes("bundle identifier")) {
+        return { stdout: "com.google.antigravity\n", stderr: "", code: 0 };
+      }
+      return {
+        stdout: "",
+        stderr: "execution error: Gemini did not become frontmost (-1719)",
+        code: 1,
+      };
+    }
+    return { stdout: "", stderr: "", code: 0 };
+  };
+
+  const trigger = new GeminiAppTrigger(runner, "darwin");
+  const res = await trigger.dispatch({
+    jobId: "job-frontmost-guard",
+    newChat: false,
+    triggerMode: "auto",
+    restoreFocus: true,
+    restoreFocusDelayMs: 0,
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.status, "needs_user_action");
+  assert.match(res.reason ?? "", /did not become frontmost/i);
+  const pbcopyCalls = calls.filter((c) => c.cmd === "pbcopy");
+  assert.equal(pbcopyCalls.length, 2);
+  assert.equal(pbcopyCalls[1].input, originalClipboard);
+});
+
+test("createDefaultExecRunner times out hung processes with -1712 and maps cleanly to needs_user_action", async () => {
+  const runner = createDefaultExecRunner(100);
+  const start = Date.now();
+  const res = await runner(process.execPath, [
+    "-e",
+    'process.on("SIGTERM", () => {}); setInterval(() => {}, 60000);',
+  ]);
+  const elapsed = Date.now() - start;
+
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /timed out/i);
+  assert.match(res.stderr, /-1712/);
+  assert.ok(elapsed < 2000, `Expected timeout quickly, took ${elapsed}ms`);
+
+  const trigger = new GeminiAppTrigger(
+    async (cmd, args, input) => {
+      if (cmd === "pbpaste") return { stdout: "saved", stderr: "", code: 0 };
+      if (cmd === "pbcopy") return { stdout: "", stderr: "", code: 0 };
+      if (cmd === "osascript" && args.join("\n").includes("bundle identifier")) {
+        return { stdout: "com.google.antigravity\n", stderr: "", code: 0 };
+      }
+      return await runner(process.execPath, ["-e", "setInterval(() => {}, 60000);"], input);
+    },
+    "darwin"
+  );
+  const dispatchRes = await trigger.dispatch({
+    jobId: "job-hung-osascript",
+    newChat: false,
+    triggerMode: "auto",
+    restoreFocus: false,
+    restoreFocusDelayMs: 0,
+  });
+  assert.equal(dispatchRes.ok, false);
+  assert.equal(dispatchRes.status, "needs_user_action");
+  assert.match(dispatchRes.reason ?? "", /-1712|timed out/i);
 });

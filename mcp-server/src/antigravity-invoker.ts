@@ -340,6 +340,7 @@ export class AntigravityInvoker {
         };
       }
       conversationId = parsedId;
+      this.broker.setConversationId(job.jobId, conversationId);
       // Transition out of "queued" immediately so concurrent claim_incoming calls cannot steal this job.
       this.broker.claimIncomingAntigravityJob(job.jobId);
     } catch (err) {

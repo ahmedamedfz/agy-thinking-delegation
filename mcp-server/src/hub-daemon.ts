@@ -1,4 +1,6 @@
+#!/usr/bin/env node
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -40,6 +42,14 @@ import { JobBroker, type BrokerJobRecord } from "./job-broker.js";
 import { MetricsTracker, type MetricStatus } from "./metrics.js";
 
 export const HUB_VERSION = "0.5.0-wip";
+const MAX_RETAINED_JOB_ENTRIES = 200;
+const TERMINAL_BROKER_STATUSES = new Set<BrokerJobRecord["status"]>([
+  "completed",
+  "needs_user_action",
+  "error",
+  "timeout",
+  "cancelled",
+]);
 
 export interface HubDaemonOptions {
   baseDir?: string;
@@ -797,6 +807,7 @@ export class HubDaemon {
 
   private config: HubConfig = structuredClone(DEFAULT_HUB_CONFIG);
   private configWarnings: string[] = [];
+  private interpolatedSecrets: Record<string, string[]> = {};
   private token = "";
   private bridge: ExtensionBridge | null = null;
   private metrics = new MetricsTracker();
@@ -836,6 +847,7 @@ export class HubDaemon {
     const loaded = await loadHubConfig(this.paths.configPath);
     this.config = loaded.config;
     this.configWarnings = loaded.warnings;
+    this.interpolatedSecrets = loaded.interpolatedSecrets;
     this.broker = new JobBroker({
       claimTimeoutMs: this.config.geminiApp.claimTimeoutMs,
       resultTimeoutMs: this.config.geminiApp.resultTimeoutMs,
@@ -846,7 +858,11 @@ export class HubDaemon {
       this.invokerDeps
     );
 
-    await this.downstreamPool.sync(this.config.downstreamServers);
+    await this.downstreamPool.sync(
+      this.config.downstreamServers,
+      process.env,
+      this.interpolatedSecrets
+    );
 
     const chromeBridgePort =
       this.chromeBridgePortOverride ?? this.config.hub.chromeBridgePort;
@@ -1008,10 +1024,10 @@ export class HubDaemon {
     const httpServer = this.httpServer;
     this.httpServer = null;
     if (httpServer) {
-      httpServer.closeIdleConnections?.();
-      httpServer.closeAllConnections?.();
       await new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
+        httpServer.closeIdleConnections?.();
+        httpServer.closeAllConnections?.();
       });
     }
 
@@ -1037,7 +1053,14 @@ export class HubDaemon {
     req: http.IncomingMessage,
     res: http.ServerResponse
   ): void {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Bad Request" }));
+      return;
+    }
     if (url.pathname === "/health" && req.method === "GET") {
       if (!isAuthorized(req, this.token)) {
         res.writeHead(401, { "Content-Type": "application/json" });
@@ -1106,6 +1129,11 @@ export class HubDaemon {
     }
 
     if (msg.type !== "request" || !msg.id) {
+      return;
+    }
+
+    if (this.stopPromise) {
+      this.sendRpcError(conn.ws, msg.id, "Hub daemon is shutting down.");
       return;
     }
 
@@ -1240,14 +1268,22 @@ export class HubDaemon {
     loaded: LoadHubConfigResult,
     alwaysBroadcast: boolean
   ): Promise<Record<string, unknown>> {
+    if (this.stopPromise) {
+      return { ok: false, error: "Hub daemon is shutting down." };
+    }
     this.config = loaded.config;
     this.configWarnings = loaded.warnings;
+    this.interpolatedSecrets = loaded.interpolatedSecrets;
     this.invoker = new AntigravityInvoker(
       this.broker,
       this.config.antigravity,
       this.invokerDeps
     );
-    const syncRes = await this.downstreamPool.sync(this.config.downstreamServers);
+    const syncRes = await this.downstreamPool.sync(
+      this.config.downstreamServers,
+      process.env,
+      this.interpolatedSecrets
+    );
     if (alwaysBroadcast || syncRes.changed) {
       this.broadcastToolsChanged(
         alwaysBroadcast ? "config_reload" : "downstream_changed"
@@ -2347,6 +2383,7 @@ export class HubDaemon {
               extractFormat: args.extract_format,
               recorded: false,
             });
+            this.pruneBrokerJobMeta();
             return jsonText({
               ok: true,
               job_id: dispatched.job.jobId,
@@ -2391,6 +2428,7 @@ export class HubDaemon {
           fileBytesOffloaded,
           status: "running",
         });
+        this.pruneActiveChromeJobs();
         return jsonText({
           ok: true,
           job_id: newJobId,
@@ -2476,6 +2514,7 @@ export class HubDaemon {
         // Best-effort stop
       }
       job.status = "cancelled";
+      this.pruneActiveChromeJobs();
       return jsonText({ ok: true, job_id: args.job_id, status: "cancelled" });
     }
 
@@ -2490,6 +2529,7 @@ export class HubDaemon {
 
         if (ev.status === "needs_user_action") {
           job.status = "needs_user_action";
+          this.pruneActiveChromeJobs();
           this.metrics.record({
             tool: "web_ai_job:wait",
             provider: job.provider,
@@ -2515,6 +2555,7 @@ export class HubDaemon {
         if (ev.status === "completed" && ev.text) {
           job.status = "completed";
           job.lastText = ev.text;
+          this.pruneActiveChromeJobs();
           this.metrics.record({
             tool: "web_ai_job:wait",
             provider: job.provider,
@@ -2564,6 +2605,7 @@ export class HubDaemon {
         poll.status === "needs_user_action"
       ) {
         job.status = "needs_user_action";
+        this.pruneActiveChromeJobs();
         this.metrics.record({
           tool: "web_ai_job:async",
           provider: job.provider,
@@ -2590,6 +2632,7 @@ export class HubDaemon {
         if (job.status !== "completed") {
           job.status = "completed";
           job.lastText = poll.text;
+          this.pruneActiveChromeJobs();
           this.metrics.record({
             tool: "web_ai_job:async",
             provider: job.provider,
@@ -2628,6 +2671,35 @@ export class HubDaemon {
     }
   }
 
+  private pruneBrokerJobMeta(): void {
+    if (this.brokerJobMeta.size <= MAX_RETAINED_JOB_ENTRIES) {
+      return;
+    }
+    for (const [id, meta] of this.brokerJobMeta.entries()) {
+      if (this.brokerJobMeta.size <= MAX_RETAINED_JOB_ENTRIES) {
+        break;
+      }
+      const liveJob = this.broker.getJob(id);
+      if (!liveJob || TERMINAL_BROKER_STATUSES.has(liveJob.status) || meta.recorded) {
+        this.brokerJobMeta.delete(id);
+      }
+    }
+  }
+
+  private pruneActiveChromeJobs(): void {
+    if (this.activeChromeJobs.size <= MAX_RETAINED_JOB_ENTRIES) {
+      return;
+    }
+    for (const [id, job] of this.activeChromeJobs.entries()) {
+      if (this.activeChromeJobs.size <= MAX_RETAINED_JOB_ENTRIES) {
+        break;
+      }
+      if (job.status !== "running") {
+        this.activeChromeJobs.delete(id);
+      }
+    }
+  }
+
   private formatBrokerJobOutcome(
     job: BrokerJobRecord,
     action: "wait" | "poll"
@@ -2648,6 +2720,9 @@ export class HubDaemon {
         responseChars: rawText.length,
         fileBytesOffloaded: meta.fileBytesOffloaded,
       });
+    }
+    if (TERMINAL_BROKER_STATUSES.has(job.status)) {
+      this.pruneBrokerJobMeta();
     }
 
     const providerLabel =
@@ -2847,9 +2922,18 @@ async function runDaemonCli(): Promise<void> {
   process.on("SIGTERM", shutdown);
 }
 
-const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
-const selfPath = fileURLToPath(import.meta.url);
-if (invokedPath && invokedPath === selfPath) {
+function isMainModule(metaUrl: string): boolean {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  const selfPath = fileURLToPath(metaUrl);
+  try {
+    return realpathSync(entryArg) === realpathSync(selfPath);
+  } catch {
+    return path.resolve(entryArg) === path.resolve(selfPath);
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   runDaemonCli().catch((err) => {
     console.error("[agy-mcp-hub] Fatal daemon error:", err);
     process.exit(1);

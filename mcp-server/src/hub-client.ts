@@ -1,5 +1,7 @@
+#!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -17,7 +19,7 @@ import { resolveHubPaths, type HubPaths } from "./hub-config.js";
 const CLIENT_VERSION = "0.5.0-wip";
 const DAEMON_START_TIMEOUT_MS = 10_000;
 const LOCK_STALE_MS = 15_000;
-const RPC_TIMEOUT_MS = 320_000;
+const RPC_TIMEOUT_MS = 660_000;
 
 interface DaemonInfo {
   pid: number;
@@ -446,9 +448,18 @@ export async function runHubClient(
   process.on("SIGTERM", shutdown);
 }
 
-const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
-const selfPath = fileURLToPath(import.meta.url);
-if (invokedPath && invokedPath === selfPath) {
+function isMainModule(metaUrl: string): boolean {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  const selfPath = fileURLToPath(metaUrl);
+  try {
+    return realpathSync(entryArg) === realpathSync(selfPath);
+  } catch {
+    return path.resolve(entryArg) === path.resolve(selfPath);
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   runHubClient(parseCliArgs(process.argv.slice(2))).catch((err) => {
     console.error("[thinking-delegation-bridge] Fatal hub client error:", err);
     process.exit(1);

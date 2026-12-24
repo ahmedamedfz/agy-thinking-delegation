@@ -168,6 +168,7 @@ test("primary path (wait: false): returns running immediately with jobId, conver
   assert.equal(calledUrls.length, 1);
   assert.match(calledUrls[0], /\/CreateConversation$/);
   assert.equal(broker.getJob(res.jobId)?.status, "claimed");
+  assert.equal(broker.getJob(res.jobId)?.conversationId, "conv-async-1");
   assert.equal(broker.claimIncomingAntigravityJob(), null);
 });
 

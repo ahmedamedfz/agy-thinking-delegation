@@ -40,6 +40,7 @@ export interface TriggerDispatchResult {
 
 const GEMINI_APP_PATH = "/Applications/Gemini.app";
 const GEMINI_BUNDLE_ID = "com.google.GeminiMacOS";
+const DEFAULT_EXEC_TIMEOUT_MS = 15_000;
 
 const FRONTMOST_BUNDLE_SCRIPT =
   'tell application "System Events" to get bundle identifier of first application process whose frontmost is true';
@@ -53,41 +54,106 @@ export function buildTriggerPrompt(jobId: string): string {
   return `[AGY-HUB job:${safeJobId}] Call hub_claim_job(job_id="${safeJobId}"), complete the task, then call hub_submit_result(job_id="${safeJobId}", ...).`;
 }
 
-export const defaultExecRunner: ExecRunner = (cmd, args, input) =>
-  new Promise<ExecResult>((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    child.stdin.on("error", () => {
-      // Ignore EPIPE if child closes stdin early; close event reports exit code.
-    });
-    child.on("error", (err) => {
-      reject(err);
-    });
-    child.on("close", (code) => {
-      resolve({
-        stdout,
-        stderr,
-        code: code ?? 1,
+export function createDefaultExecRunner(
+  timeoutMs: number = DEFAULT_EXEC_TIMEOUT_MS
+): ExecRunner {
+  return (cmd, args, input) =>
+    new Promise<ExecResult>((resolve, reject) => {
+      const child = spawn(cmd, args, {
+        stdio: ["pipe", "pipe", "pipe"],
       });
-    });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      let timedOut = false;
+      let killTimer: NodeJS.Timeout | undefined;
 
-    if (input !== undefined) {
-      child.stdin.write(input, "utf8");
-    }
-    child.stdin.end();
-  });
+      const finishResolve = (result: ExecResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+        resolve(result);
+      };
+
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+        reject(err);
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process may have already exited.
+        }
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process may have already exited.
+          }
+          child.stdout.destroy();
+          child.stderr.destroy();
+          const timeoutMsg = `Command "${cmd}" timed out after ${timeoutMs}ms (-1712)`;
+          finishResolve({
+            stdout,
+            stderr: stderr.trim()
+              ? `${stderr.trim()}\n${timeoutMsg}`
+              : timeoutMsg,
+            code: 124,
+          });
+        }, 150);
+        killTimer.unref?.();
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if child closes stdin early; close event reports exit code.
+      });
+      child.on("error", (err) => {
+        finishReject(err);
+      });
+      child.on("close", (code) => {
+        if (timedOut) {
+          const timeoutMsg = `Command "${cmd}" timed out after ${timeoutMs}ms (-1712)`;
+          finishResolve({
+            stdout,
+            stderr: stderr.trim()
+              ? `${stderr.trim()}\n${timeoutMsg}`
+              : timeoutMsg,
+            code: 124,
+          });
+          return;
+        }
+        finishResolve({
+          stdout,
+          stderr,
+          code: code ?? 1,
+        });
+      });
+
+      if (input !== undefined) {
+        child.stdin.write(input, "utf8");
+      }
+      child.stdin.end();
+    });
+}
+
+export const defaultExecRunner: ExecRunner = createDefaultExecRunner();
 
 function escapeAppleScriptString(value: string): string {
   return value
@@ -104,6 +170,7 @@ function buildGeminiTriggerScript(newChat: boolean): string {
     '    if (exists application process "Gemini") and (frontmost of application process "Gemini") then exit repeat',
     "    delay 0.1",
     "  end repeat",
+    '  if not ((exists application process "Gemini") and (frontmost of application process "Gemini")) then error "Gemini did not become frontmost" number -1719',
     "  delay 0.1",
   ];
   if (newChat) {
@@ -162,6 +229,14 @@ function mapFailureResult(
   message: string,
   previousAppBundleId?: string
 ): TriggerDispatchResult {
+  if (message.toLowerCase().includes("gemini did not become frontmost")) {
+    return {
+      ok: false,
+      status: "needs_user_action",
+      reason: `Gemini.app did not become frontmost (${message}); aborting keystroke trigger to avoid typing into the wrong app. Ensure Gemini.app is running and Automation/Accessibility permissions are granted.`,
+      ...(previousAppBundleId ? { previousAppBundleId } : {}),
+    };
+  }
   const tccHint = classifyTccError(message);
   if (tccHint) {
     return {

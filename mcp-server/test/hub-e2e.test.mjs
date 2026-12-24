@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -926,6 +927,16 @@ test("Review Round 1: session workspaceRoot fallback, timeout cancellation, star
     );
     assert.equal(invRes.ok, true);
     const flowBJobId = invRes.jobId;
+    const jobStatusRes = JSON.parse(
+      (
+        await gemClient.callTool("hub_status", {
+          action: "job_status",
+          job_id: flowBJobId,
+        })
+      ).content[0].text
+    );
+    assert.equal(jobStatusRes.ok, true);
+    assert.equal(jobStatusRes.job.conversationId, "conv-r1-1");
     const badGemSubmit = await gemClient.callTool("hub_submit_result", {
       job_id: flowBJobId,
       status: "completed",
@@ -1052,5 +1063,140 @@ test("Review Round 1: session workspaceRoot fallback, timeout cancellation, star
     await daemon.stop();
     await fs.rm(tmpBase, { recursive: true, force: true });
     await fs.rm(tmpWork, { recursive: true, force: true });
+  }
+});
+
+test("Final fix wave: malformed HTTP target returns 400 without crashing daemon", async () => {
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hub-badurl-"));
+  const daemon = new HubDaemon({
+    baseDir: tmpBase,
+    port: 0,
+    chromeBridgePort: 0,
+    allowLocalTest: true,
+    enableConfigWatch: false,
+    platform: "darwin",
+  });
+
+  try {
+    const info = await daemon.start();
+    const rawResponse = await new Promise((resolve, reject) => {
+      const socket = net.createConnection({ host: "127.0.0.1", port: info.port }, () => {
+        socket.write("GET //:123/foo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+      });
+      let data = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk) => {
+        data += chunk;
+      });
+      socket.on("end", () => resolve(data));
+      socket.on("error", reject);
+    });
+
+    assert.match(rawResponse, /^HTTP\/1\.1 400 Bad Request/);
+
+    // Daemon must remain alive and continue serving /health.
+    const healthAfter = await httpGetStatus(`http://127.0.0.1:${info.port}/health`, {
+      Authorization: `Bearer ${info.token}`,
+    });
+    assert.equal(healthAfter.statusCode, 200);
+  } finally {
+    await daemon.stop();
+    await fs.rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("Final fix wave: shebangs present and symlinked hub-client.js matches entrypoint guard", async () => {
+  for (const rel of ["dist/hub-client.js", "dist/hub-daemon.js", "dist/index.js"]) {
+    const content = await fs.readFile(path.resolve(rel), "utf8");
+    assert.ok(content.startsWith("#!/usr/bin/env node\n"), `Missing shebang in ${rel}`);
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hub-symlink-"));
+  const tmpHubDir = path.join(tmpDir, "hub");
+  const symlinkPath = path.join(tmpDir, "mcp-hub-client-link.js");
+  await fs.symlink(path.resolve("dist/hub-client.js"), symlinkPath);
+
+  const child = spawn(process.execPath, [symlinkPath, "--client=gemini-app"], {
+    cwd: os.tmpdir(),
+    env: {
+      ...process.env,
+      HUB_BASE_DIR: tmpHubDir,
+      HUB_PORT: "0",
+      BRIDGE_PORT: "0",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const responses = new Map();
+  let buffer = "";
+  let stderr = "";
+  let exitedEarly = false;
+  child.on("exit", () => {
+    exitedEarly = true;
+  });
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined) responses.set(msg.id, msg);
+      } catch {
+        // ignore non-JSON
+      }
+    }
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+
+  try {
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "symlink-test", version: "1.0.0" },
+        },
+      }) + "\n"
+    );
+    const start = Date.now();
+    while (Date.now() - start < 6000) {
+      if (responses.has(1)) break;
+      if (exitedEarly) {
+        throw new Error(`Symlinked hub-client.js exited early. stderr=${stderr}`);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const initRes = responses.get(1);
+    assert.ok(initRes, `Timed out waiting for symlinked hub-client init. stderr=${stderr}`);
+    assert.equal(initRes.result.serverInfo.version, "0.5.0-wip");
+  } finally {
+    child.kill();
+    try {
+      const daemonInfo = JSON.parse(
+        await fs.readFile(path.join(tmpHubDir, "daemon.json"), "utf8")
+      );
+      if (typeof daemonInfo.pid === "number") {
+        process.kill(daemonInfo.pid, "SIGTERM");
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(daemonInfo.pid, 0);
+            await new Promise((r) => setTimeout(r, 30));
+          } catch {
+            break;
+          }
+        }
+      }
+    } catch {
+      // daemon already stopped
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

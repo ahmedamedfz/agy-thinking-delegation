@@ -65,10 +65,22 @@ const SENSITIVE_HEADER_KEY_PATTERN = /auth|token|key|secret|cookie|password|cred
 
 function resolveRemoteHeaders(
   headers: Record<string, string>,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  extraSecrets: string[] = []
 ): ResolvedRemoteConfig {
-  const { resolved, missingVars } = interpolateHeaders(headers, env);
+  const { resolved, missingVars, interpolatedValues } = interpolateHeaders(headers, env);
   const secrets = new Set<string>();
+
+  for (const secretVal of extraSecrets) {
+    if (secretVal && secretVal.length > 0) {
+      secrets.add(secretVal);
+    }
+  }
+  for (const secretVal of interpolatedValues) {
+    if (secretVal && secretVal.length > 0) {
+      secrets.add(secretVal);
+    }
+  }
 
   for (const [key, rawVal] of Object.entries(headers)) {
     const resolvedVal = resolved[key];
@@ -466,7 +478,8 @@ export class DownstreamPool {
    */
   async sync(
     servers: Record<string, DownstreamServerConfig>,
-    env: NodeJS.ProcessEnv = process.env
+    env: NodeJS.ProcessEnv = process.env,
+    extraSecretsByServer: Record<string, string[]> = {}
   ): Promise<{ changed: boolean; statuses: DownstreamServerStatus[] }> {
     return this.enqueue(async () => {
       const targetEntries = Object.entries(servers);
@@ -491,12 +504,16 @@ export class DownstreamPool {
       for (const [name, config] of targetEntries) {
         const remote =
           config.transport === "http" || config.transport === "sse"
-            ? resolveRemoteHeaders(config.headers, env)
+            ? resolveRemoteHeaders(config.headers, env, extraSecretsByServer[name] ?? [])
             : undefined;
         const fingerprint = computeServerFingerprint(config, remote);
         const existing = this.entries.get(name);
 
         if (existing && existing.fingerprint === fingerprint) {
+          if (remote && remote.secrets.length > 0) {
+            const merged = new Set([...existing.secrets, ...remote.secrets]);
+            existing.secrets = Array.from(merged).sort((a, b) => b.length - a.length);
+          }
           continue;
         }
 

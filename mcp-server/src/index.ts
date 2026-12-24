@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { runHubClient } from "./hub-client.js";
 import type { HubClientRole } from "./hub-config.js";
 

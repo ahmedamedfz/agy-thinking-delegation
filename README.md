@@ -15,7 +15,7 @@ It connects **Antigravity.app** (your local coding/IDE executor), **Gemini.app**
   - Routes brainstorming, planning, PM review, research, synthesis, drafting, and macOS native context to **`Gemini.app`** by default (`silent: false`), keeping code edits, builds, tests, git, and browser DevTools in **`Antigravity.app`**.
   - Set `silent: true` for quiet background runs without switching UI focus, or use `provider: "gemini" | "deepseek"` / `mode: "parallel"` / `mode: "cross_critique"` to route through Chrome tabs.
 - **Bidirectional Delegation**:
-  - **Flow A (`Antigravity.app → Gemini.app`):** Antigravity queues the full prompt and workspace context in the Hub (`JobBroker`), triggers `Gemini.app` with a tiny opaque job pointer (preserving your clipboard and restoring focus), and `Gemini.app` pulls the full payload via `hub_claim_job` and returns results via `hub_submit_result`.
+  - **Flow A (`Antigravity.app → Gemini.app`):** Antigravity queues the full prompt and workspace context in the Hub (`JobBroker`), triggers `Gemini.app` with a tiny opaque job pointer (preserving plain-text clipboard contents via `pbpaste`/`pbcopy` and restoring focus), and `Gemini.app` pulls the full payload via `hub_claim_job` and returns results via `hub_submit_result`.
   - **Flow B (`Gemini.app → Antigravity.app`):** `Gemini.app` calls `invoke_antigravity`, which launches `Antigravity.app` if offline (macOS), creates an Antigravity conversation via local `ConversationService`, and returns the result via `web_ai_job(action="submit_result")` (with a `RUN_STATE_IDLE` safety net and a `queued_manual` / `claim_incoming` fallback if credentials are absent).
 - **4 Focused Hub Tools per Client**:
   - **Antigravity.app:** `web_ai_status`, `web_ai_chats`, `ask_web_ai`, `web_ai_job`
@@ -85,7 +85,7 @@ agy-thinking-delegation/
 │   │   ├── bridge.ts           # Chrome Extension WebSocket bridge (127.0.0.1:47891)
 │   │   ├── file-broker.ts      # Sandboxed file reader, SEARCH/REPLACE editor & rollback
 │   │   ├── metrics.ts          # Session telemetry & token estimation
-│   │   └── index.ts            # Legacy standalone Chrome-only stdio entrypoint
+│   │   └── index.ts            # Thin compatibility entrypoint delegating to runHubClient()
 │   └── test/                   # Unit & E2E tests (node --test)
 └── plugin/                     # Antigravity Plugin Bundle
     ├── plugin.json
@@ -175,7 +175,7 @@ Restart or reload Antigravity and confirm **Thinking Delegation (Unified MCP Hub
 
 ### 4. Grant macOS Automation & Accessibility Permissions (for Approach 1)
 
-By default (`geminiApp.triggerMode: "auto"`), `agy-mcp-hub` sends a tiny single-line pointer (`[AGY-HUB job:<id>] ...`) to `Gemini.app` via `osascript` / `System Events`, preserves your clipboard, and restores focus to your previous app.
+By default (`geminiApp.triggerMode: "auto"`), `agy-mcp-hub` sends a tiny single-line pointer (`[AGY-HUB job:<id>] ...`) to `Gemini.app` via `osascript` / `System Events`, preserves plain-text clipboard contents via `pbpaste`/`pbcopy`, and restores focus to your previous app.
 
 1. When macOS prompts for permission to control **System Events** and **Gemini**, click **Allow**.
 2. Also verify **System Settings → Privacy & Security**:
@@ -284,7 +284,7 @@ To switch to Approach 2 cleanly:
 ## Security & Limitations
 
 - **Loopback Token Auth:** Hub HTTP (`/health`) and WebSocket (`/client`) endpoints bind strictly to `127.0.0.1` and require the 32-byte bearer token stored in `~/.agy-mcp-hub/auth.token` (`0600` permissions).
-- **Zero-Secret Triggering:** `GeminiAppTrigger` only pastes an opaque `[AGY-HUB job:<id>]` pointer—never prompts, tokens, or file contents—and restores the user's clipboard before restoring window focus.
+- **Zero-Secret Triggering:** `GeminiAppTrigger` only pastes an opaque `[AGY-HUB job:<id>]` pointer—never prompts, tokens, or file contents—and restores plain-text clipboard contents via `pbpaste`/`pbcopy` before restoring window focus.
 - **Workspace Sandbox & Secret Blocking:** `file_paths` and `edit_files` are restricted strictly to `workspace_root`, block `.env` / private key / credential files, and save backups in `.agy-backups/<backupId>/`.
 - **Recursion Guard:** `antigravity.maxDepth` (default `1`) prevents infinite `Antigravity ⇄ Gemini.app` invocation loops (`recursion_blocked`).
 - **No Checkpoint Bypass:** Login, CAPTCHA, macOS TCC Automation/Accessibility permissions, `Gemini.app` tool-approval prompts, and Chrome Task checkpoints return `needs_user_action` for manual user completion.
@@ -301,6 +301,8 @@ To switch to Approach 2 cleanly:
   - The connected Antigravity MCP child process did not receive `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`. Inside `Antigravity.app`, run `web_ai_job(action="claim_incoming")` and complete it via `web_ai_job(action="submit_result")`.
 - **Chrome Extension status shows `Disconnected`:**
   - Verify Antigravity is running, `npm run build` produced `mcp-server/dist/`, and `mcp_config.json` points to `mcp-server/dist/hub-client.js` with `--client=antigravity`.
+- **Chrome Web Bridge call times out or appears stuck:**
+  - Call `web_ai_chats(provider, action="last_response", extract_format="meta")` to check whether the tab is still generating or recover the completed response without re-sending the prompt.
 - **Port `47892` or `47891` is already in use:**
   - Update `hub.port` / `hub.chromeBridgePort` in `~/.agy-mcp-hub/unified-mcp.json` (and update `BRIDGE_PORT` / extension popup if changing the Chrome bridge port).
 

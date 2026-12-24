@@ -12,6 +12,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 
 import { DownstreamPool } from "../dist/downstream-pool.js";
+import { loadHubConfig } from "../dist/hub-config.js";
 
 async function writeMockStdioServer(dir, filename = "mock-stdio-mcp.mjs") {
   const sdkServerMcpUrl = pathToFileURL(
@@ -618,6 +619,96 @@ process.stdin.on("end", () => process.exit(0));
     assert.equal(degradedAfterClose.error, degradedBeforeExit.error);
   } finally {
     await pool.closeAll();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Regression: loadHubConfig -> DownstreamPool.sync redacts interpolated secrets in non-standard headers on connect and runtime errors", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-downstream-custom-secret-"));
+  const customSecret = "custom-header-secret-value-xyz-7788";
+  const sseCustomSecret = "x-sec-99";
+  const pool = new DownstreamPool({ connectTimeoutMs: 2000 });
+
+  // HTTP server that echoes X-Custom-Header in an error body during connect.
+  const echoHttpServer = http.createServer((req, res) => {
+    const hdr = req.headers["x-custom-header"] ?? "";
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: `rejected custom header ${hdr}` }));
+  });
+  await new Promise((resolve) => echoHttpServer.listen(0, "127.0.0.1", resolve));
+  const echoPort = echoHttpServer.address().port;
+
+  // SSE server that emits a malformed event containing the custom secret after connect.
+  const mockSse = await startMockSseMcpServer();
+
+  try {
+    const configPath = path.join(tmpDir, "unified-mcp.json");
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        downstreamServers: {
+          custom_http: {
+            transport: "http",
+            url: `http://127.0.0.1:${echoPort}/mcp`,
+            headers: {
+              "X-Custom-Header": "${MY_CUSTOM_SECRET}",
+            },
+            clients: ["antigravity"],
+            enabled: true,
+          },
+          custom_sse: {
+            transport: "sse",
+            url: mockSse.url,
+            headers: {
+              "X-Custom-Header": "${MY_SSE_SECRET}",
+            },
+            clients: ["antigravity"],
+            enabled: true,
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const loaded = await loadHubConfig(configPath, {
+      MY_CUSTOM_SECRET: customSecret,
+      MY_SSE_SECRET: sseCustomSecret,
+    });
+    assert.equal(loaded.usedDefaults, false);
+    assert.ok(loaded.interpolatedSecrets.custom_http?.includes(customSecret));
+    assert.ok(loaded.interpolatedSecrets.custom_sse?.includes(sseCustomSecret));
+    assert.equal(
+      loaded.warnings.some((w) => w.includes(customSecret) || w.includes(sseCustomSecret)),
+      false
+    );
+
+    // Deliberately pass empty env {} so DownstreamPool cannot rely on raw ${ENV_VAR} placeholders.
+    const syncRes = await pool.sync(
+      loaded.config.downstreamServers,
+      {},
+      loaded.interpolatedSecrets
+    );
+    const byName = Object.fromEntries(syncRes.statuses.map((s) => [s.name, s]));
+
+    // Connect error must redact the non-standard header secret.
+    assert.equal(byName.custom_http.status, "degraded");
+    assert.ok(byName.custom_http.error?.includes("[REDACTED]"));
+    assert.equal(byName.custom_http.error?.includes(customSecret), false);
+
+    // Runtime SSE error must also redact the non-standard header secret.
+    assert.equal(byName.custom_sse.status, "connected");
+    mockSse.emitMalformedEvent(sseCustomSecret);
+    await new Promise((r) => setTimeout(r, 30));
+    const degradedSse = pool.getStatuses().find((s) => s.name === "custom_sse");
+    assert.equal(degradedSse.status, "degraded");
+    assert.ok(degradedSse.error?.includes("[REDACTED]"));
+    assert.equal(degradedSse.error?.includes(sseCustomSecret), false);
+  } finally {
+    await pool.closeAll();
+    await mockSse.close();
+    echoHttpServer.closeAllConnections?.();
+    await new Promise((resolve) => echoHttpServer.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

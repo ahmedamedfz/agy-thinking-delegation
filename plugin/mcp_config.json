@@ -3,7 +3,8 @@
     "thinking-delegation-bridge": {
       "command": "node",
       "args": [
-        "c:/Users/ahmad/Documents/Gemini/agy-thinking-delegation/mcp-server/dist/index.js"
+        "/PATH/TO/agy-thinking-delegation/mcp-server/dist/hub-client.js",
+        "--client=antigravity"
       ],
       "env": {
         "BRIDGE_PORT": "47891"

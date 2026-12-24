@@ -1,11 +1,20 @@
 import type { Provider } from "./bridge.js";
 
+export type MetricProvider = Provider | "gemini_app" | "antigravity";
+
+export const METRIC_PROVIDERS: readonly MetricProvider[] = [
+  "gemini",
+  "deepseek",
+  "gemini_app",
+  "antigravity",
+];
+
 export type MetricStatus = "completed" | "error" | "needs_user_action" | "timeout";
 
 export interface DelegationMetricEntry {
   timestamp: string;
   tool: string;
-  provider: Provider;
+  provider: MetricProvider;
   status: MetricStatus;
   durationMs: number;
   promptChars: number;
@@ -50,8 +59,34 @@ export interface MetricsSummary {
     estimatedTokensOffloaded: number;
     estimatedExternalTokensProcessed: number;
   };
-  byProvider: Record<Provider, ProviderBreakdown>;
+  byProvider: Record<MetricProvider, ProviderBreakdown>;
+  utilizationSharePercent: Record<MetricProvider, number>;
   byTool: Record<string, ToolBreakdown>;
+}
+
+interface InternalProviderStat {
+  requests: number;
+  succeeded: number;
+  failed: number;
+  needsUserAction: number;
+  totalDurationMs: number;
+  responseChars: number;
+}
+
+function createEmptyProviderStats(): Record<MetricProvider, InternalProviderStat> {
+  return Object.fromEntries(
+    METRIC_PROVIDERS.map((provider) => [
+      provider,
+      {
+        requests: 0,
+        succeeded: 0,
+        failed: 0,
+        needsUserAction: 0,
+        totalDurationMs: 0,
+        responseChars: 0,
+      },
+    ])
+  ) as Record<MetricProvider, InternalProviderStat>;
 }
 
 const MAX_RECENT = 20;
@@ -72,34 +107,8 @@ export class MetricsTracker {
   private responseCharsReceived = 0;
   private internalDraftCharsAbsorbed = 0;
 
-  private providerStats: Record<
-    Provider,
-    {
-      requests: number;
-      succeeded: number;
-      failed: number;
-      needsUserAction: number;
-      totalDurationMs: number;
-      responseChars: number;
-    }
-  > = {
-    gemini: {
-      requests: 0,
-      succeeded: 0,
-      failed: 0,
-      needsUserAction: 0,
-      totalDurationMs: 0,
-      responseChars: 0,
-    },
-    deepseek: {
-      requests: 0,
-      succeeded: 0,
-      failed: 0,
-      needsUserAction: 0,
-      totalDurationMs: 0,
-      responseChars: 0,
-    },
-  };
+  private providerStats: Record<MetricProvider, InternalProviderStat> =
+    createEmptyProviderStats();
 
   private toolStats = new Map<
     string,
@@ -108,7 +117,7 @@ export class MetricsTracker {
 
   record(input: {
     tool: string;
-    provider: Provider;
+    provider: MetricProvider;
     status: MetricStatus;
     durationMs: number;
     promptChars?: number;
@@ -180,36 +189,25 @@ export class MetricsTracker {
         ? Math.round((this.totalSucceeded / this.totalRequests) * 1000) / 10
         : 0;
 
-    const byProvider = {
-      gemini: {
-        requests: this.providerStats.gemini.requests,
-        succeeded: this.providerStats.gemini.succeeded,
-        failed: this.providerStats.gemini.failed,
-        needsUserAction: this.providerStats.gemini.needsUserAction,
+    const byProvider = {} as Record<MetricProvider, ProviderBreakdown>;
+    const utilizationSharePercent = {} as Record<MetricProvider, number>;
+
+    for (const provider of METRIC_PROVIDERS) {
+      const stat = this.providerStats[provider];
+      byProvider[provider] = {
+        requests: stat.requests,
+        succeeded: stat.succeeded,
+        failed: stat.failed,
+        needsUserAction: stat.needsUserAction,
         avgDurationMs:
-          this.providerStats.gemini.requests > 0
-            ? Math.round(
-                this.providerStats.gemini.totalDurationMs /
-                  this.providerStats.gemini.requests
-              )
-            : 0,
-        responseChars: this.providerStats.gemini.responseChars,
-      },
-      deepseek: {
-        requests: this.providerStats.deepseek.requests,
-        succeeded: this.providerStats.deepseek.succeeded,
-        failed: this.providerStats.deepseek.failed,
-        needsUserAction: this.providerStats.deepseek.needsUserAction,
-        avgDurationMs:
-          this.providerStats.deepseek.requests > 0
-            ? Math.round(
-                this.providerStats.deepseek.totalDurationMs /
-                  this.providerStats.deepseek.requests
-              )
-            : 0,
-        responseChars: this.providerStats.deepseek.responseChars,
-      },
-    };
+          stat.requests > 0 ? Math.round(stat.totalDurationMs / stat.requests) : 0,
+        responseChars: stat.responseChars,
+      };
+      utilizationSharePercent[provider] =
+        this.totalRequests > 0
+          ? Math.round((stat.requests / this.totalRequests) * 1000) / 10
+          : 0;
+    }
 
     const byTool: Record<string, ToolBreakdown> = {};
     for (const [tool, stat] of this.toolStats.entries()) {
@@ -251,6 +249,7 @@ export class MetricsTracker {
         estimatedExternalTokensProcessed,
       },
       byProvider,
+      utilizationSharePercent,
       byTool,
     };
   }
@@ -274,24 +273,7 @@ export class MetricsTracker {
     this.fileBytesOffloaded = 0;
     this.responseCharsReceived = 0;
     this.internalDraftCharsAbsorbed = 0;
-    this.providerStats = {
-      gemini: {
-        requests: 0,
-        succeeded: 0,
-        failed: 0,
-        needsUserAction: 0,
-        totalDurationMs: 0,
-        responseChars: 0,
-      },
-      deepseek: {
-        requests: 0,
-        succeeded: 0,
-        failed: 0,
-        needsUserAction: 0,
-        totalDurationMs: 0,
-        responseChars: 0,
-      },
-    };
+    this.providerStats = createEmptyProviderStats();
     this.toolStats.clear();
   }
 }

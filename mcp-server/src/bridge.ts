@@ -188,6 +188,14 @@ export class ExtensionBridge {
     this.allowNonExtensionOrigin = allowNonExtensionOrigin;
   }
 
+  getBoundPort(): number {
+    const addr = this.wss?.address();
+    if (addr && typeof addr === "object" && "port" in addr) {
+      return addr.port;
+    }
+    return this.port;
+  }
+
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
       const wss = new WebSocketServer({
@@ -212,7 +220,7 @@ export class ExtensionBridge {
       wss.on("listening", () => {
         this.wss = wss;
         console.error(
-          `[thinking-delegation-bridge] WebSocket listening on ws://127.0.0.1:${this.port}`
+          `[thinking-delegation-bridge] WebSocket listening on ws://127.0.0.1:${this.getBoundPort()}`
         );
         resolve();
       });
@@ -405,10 +413,11 @@ export class ExtensionBridge {
   }
 
   async getStatus(): Promise<BridgeStatus> {
+    const port = this.getBoundPort();
     if (!this.isConnected()) {
       return {
         connected: false,
-        port: this.port,
+        port,
         extensionVersion: null,
         tabs: [
           { provider: "gemini", tabId: null, url: null, pinned: false, ready: false },
@@ -425,14 +434,14 @@ export class ExtensionBridge {
       );
       return {
         connected: true,
-        port: this.port,
+        port,
         extensionVersion: this.extensionVersion,
         tabs: res.tabs,
       };
     } catch {
       return {
         connected: this.isConnected(),
-        port: this.port,
+        port,
         extensionVersion: this.extensionVersion,
         tabs: [],
       };
@@ -594,5 +603,19 @@ export class ExtensionBridge {
     this.rejectAllPending(new Error("Bridge server shutting down"));
     this.client?.close();
     this.wss?.close();
+  }
+
+  closeAsync(): Promise<void> {
+    this.rejectAllPending(new Error("Bridge server shutting down"));
+    this.client?.close();
+    this.client = null;
+    const wss = this.wss;
+    this.wss = null;
+    if (!wss) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      wss.close(() => resolve());
+    });
   }
 }

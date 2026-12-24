@@ -162,10 +162,16 @@ test("file-broker parses 4-backtick fenced HTML CREATE_FILE and fallback fenced 
   assert.match(parsed2[0].content, /Fallback/);
 });
 
-test("MCP stdio server exposes exactly 4 unified tools in v0.4.2", async () => {
+test("MCP stdio server exposes exactly 4 unified tools in v0.5.0-wip", async () => {
   const serverPath = path.resolve("dist/index.js");
+  const tmpHubDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-plugin-test-hub-"));
   const child = spawn(process.execPath, [serverPath], {
-    env: { ...process.env, BRIDGE_PORT: "47998" },
+    env: {
+      ...process.env,
+      HUB_BASE_DIR: tmpHubDir,
+      HUB_PORT: "0",
+      BRIDGE_PORT: "47998",
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -210,7 +216,7 @@ test("MCP stdio server exposes exactly 4 unified tools in v0.4.2", async () => {
       },
     });
     const initRes = await waitForId(1);
-    assert.equal(initRes.result.serverInfo.version, "0.4.2");
+    assert.equal(initRes.result.serverInfo.version, "0.5.0-wip");
 
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
@@ -260,5 +266,24 @@ test("MCP stdio server exposes exactly 4 unified tools in v0.4.2", async () => {
     assert.ok("tokenSavings" in parsed);
   } finally {
     child.kill();
+    try {
+      const daemonRaw = await fs.readFile(path.join(tmpHubDir, "daemon.json"), "utf8");
+      const daemonInfo = JSON.parse(daemonRaw);
+      if (typeof daemonInfo.pid === "number") {
+        process.kill(daemonInfo.pid, "SIGTERM");
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(daemonInfo.pid, 0);
+            await new Promise((r) => setTimeout(r, 30));
+          } catch {
+            break;
+          }
+        }
+      }
+    } catch {
+      // daemon already stopped or never started
+    }
+    await fs.rm(tmpHubDir, { recursive: true, force: true });
   }
 });

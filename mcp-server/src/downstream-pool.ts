@@ -53,6 +53,7 @@ interface PoolServerEntry {
   client?: Client;
   transport?: Transport;
   secrets: string[];
+  lastTransportError?: string;
   closing: boolean;
 }
 
@@ -414,7 +415,7 @@ export class DownstreamPool {
           status: "degraded",
           toolCount: 0,
           clients: [...clients],
-          error: "Downstream connection closed unexpectedly",
+          error: entry.lastTransportError ?? "Downstream connection closed unexpectedly",
         };
         entry.tools = [];
         this.rebuildToolRegistry();
@@ -426,9 +427,18 @@ export class DownstreamPool {
         if (entry.closing || this.entries.get(name) !== entry) {
           return;
         }
-        if (entry.status.status === "degraded" && !entry.status.error) {
-          entry.status.error = sanitizeErrorMessage(err, secrets);
-        }
+        const sanitized = sanitizeErrorMessage(err, secrets);
+        entry.lastTransportError = sanitized;
+        entry.status = {
+          name,
+          transport: config.transport,
+          status: "degraded",
+          toolCount: 0,
+          clients: [...clients],
+          error: sanitized,
+        };
+        entry.tools = [];
+        this.rebuildToolRegistry();
       };
 
       return entry;

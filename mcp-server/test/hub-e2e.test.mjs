@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { WebSocket } from "ws";
+
+const execFileAsync = promisify(execFile);
 
 import { HubDaemon } from "../dist/hub-daemon.js";
 import { GeminiAppTrigger } from "../dist/gemini-app-trigger.js";
@@ -656,5 +659,398 @@ test("hub-client auto-spawns sibling hub-daemon.js even when cwd is os.tmpdir() 
       // daemon already stopped
     }
     await fs.rm(tmpHubDir, { recursive: true, force: true });
+  }
+});
+
+test("Review Round 1: daemon spawn strips Antigravity CSRF/LS/project env vars while WS register_session delivers them in-memory", async () => {
+  const tmpHubDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hub-env-strip-"));
+  const clientPath = path.resolve("dist/hub-client.js");
+  const csrfSecret = "round1-secret-csrf-should-not-be-in-daemon-env";
+  const lsAddr = "127.0.0.1:59999";
+  const projId = "proj-round1-strip";
+
+  const child = spawn(process.execPath, [clientPath, "--client=antigravity"], {
+    cwd: os.tmpdir(),
+    env: {
+      ...process.env,
+      HUB_BASE_DIR: tmpHubDir,
+      HUB_PORT: "0",
+      BRIDGE_PORT: "0",
+      ANTIGRAVITY_CSRF_TOKEN: csrfSecret,
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_PROJECT_ID: projId,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const responses = new Map();
+  let buffer = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined) responses.set(msg.id, msg);
+      } catch {
+        // ignore non-JSON
+      }
+    }
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+
+  const send = (obj) => child.stdin.write(JSON.stringify(obj) + "\n");
+  const waitForId = async (id, timeoutMs = 6000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (responses.has(id)) return responses.get(id);
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error(`Timed out waiting for id=${id}. stderr=${stderr}`);
+  };
+
+  let daemonPid;
+  try {
+    send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "ag-env-test", version: "1.0.0" },
+      },
+    });
+    await waitForId(1);
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "web_ai_status", arguments: { action: "status" } },
+    });
+    const statusRes = await waitForId(2);
+    const status = JSON.parse(statusRes.result.content[0].text);
+    assert.equal(status.antigravity.hasActiveSession, true);
+    assert.equal(status.antigravity.hasConversationService, true);
+    assert.equal(statusRes.result.content[0].text.includes(csrfSecret), false);
+
+    const daemonInfo = JSON.parse(
+      await fs.readFile(path.join(tmpHubDir, "daemon.json"), "utf8")
+    );
+    daemonPid = daemonInfo.pid;
+    assert.equal(typeof daemonPid, "number");
+
+    if (process.platform === "linux") {
+      const environ = await fs.readFile(`/proc/${daemonPid}/environ`, "utf8");
+      assert.equal(environ.includes("ANTIGRAVITY_CSRF_TOKEN="), false);
+      assert.equal(environ.includes("ANTIGRAVITY_LS_ADDRESS="), false);
+      assert.equal(environ.includes("ANTIGRAVITY_PROJECT_ID="), false);
+    } else if (process.platform === "darwin") {
+      const { stdout } = await execFileAsync("ps", ["eww", "-p", String(daemonPid)]);
+      assert.equal(stdout.includes("ANTIGRAVITY_CSRF_TOKEN="), false);
+      assert.equal(stdout.includes("ANTIGRAVITY_LS_ADDRESS="), false);
+      assert.equal(stdout.includes("ANTIGRAVITY_PROJECT_ID="), false);
+      assert.equal(stdout.includes(csrfSecret), false);
+    }
+  } finally {
+    child.kill();
+    if (typeof daemonPid === "number") {
+      try {
+        process.kill(daemonPid, "SIGTERM");
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(daemonPid, 0);
+            await new Promise((r) => setTimeout(r, 30));
+          } catch {
+            break;
+          }
+        }
+      } catch {
+        // already exited
+      }
+    }
+    await fs.rm(tmpHubDir, { recursive: true, force: true });
+  }
+});
+
+test("Review Round 1: session workspaceRoot fallback, timeout cancellation, start fallback, direction checks, and clean shutdown", async () => {
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hub-r1-base-"));
+  const tmpWork = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hub-r1-work-"));
+  await fs.writeFile(path.join(tmpWork, "session-rel.txt"), "from-session-root\n", "utf8");
+
+  const configPath = path.join(tmpBase, "unified-mcp.json");
+  await fs.writeFile(
+    configPath,
+    JSON.stringify({
+      version: 1,
+      geminiApp: {
+        enabled: true,
+        triggerMode: "auto",
+        restoreFocus: false,
+        restoreFocusDelayMs: 0,
+        claimTimeoutMs: 5000,
+        resultTimeoutMs: 5000,
+        fallbackToChromeWeb: true,
+        overflowToChromeWeb: false,
+      },
+      antigravity: {
+        defaultModel: "flash",
+        autoLaunch: false,
+        launchTimeoutMs: 2000,
+        maxDepth: 1,
+      },
+      downstreamServers: {},
+    }),
+    "utf8"
+  );
+
+  const triggerCalls = [];
+  const fakeTrigger = new GeminiAppTrigger(
+    async () => ({ stdout: "", stderr: "", code: 0 }),
+    "darwin"
+  );
+  fakeTrigger.dispatch = async (opts) => {
+    triggerCalls.push(opts);
+    return { ok: true, status: "triggered" };
+  };
+
+  const daemon = new HubDaemon({
+    baseDir: tmpBase,
+    port: 0,
+    chromeBridgePort: 0,
+    trigger: fakeTrigger,
+    invokerDeps: {
+      fetchFn: async (url) => {
+        if (String(url).endsWith("/CreateConversation")) {
+          return new Response(
+            JSON.stringify({ conversation: { id: "conv-r1-1" } }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ id: "conv-r1-1", state: { runState: "RUN_STATE_RUNNING" } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+      pollIntervalMs: 5000,
+      gracePeriodMs: 100,
+      appDataDir: tmpBase,
+    },
+    allowLocalTest: true,
+    enableConfigWatch: false,
+    platform: "darwin",
+  });
+
+  let agClient;
+  let agNoRootClient;
+  let gemClient;
+  let chromeWs;
+  const keepAliveAgent = new http.Agent({ keepAlive: true });
+
+  try {
+    const info = await daemon.start();
+    agClient = new HubTestClient(info.port, info.token, "antigravity");
+    agNoRootClient = new HubTestClient(info.port, info.token, "antigravity");
+    gemClient = new HubTestClient(info.port, info.token, "gemini-app");
+    await Promise.all([
+      agClient.connect(),
+      agNoRootClient.connect(),
+      gemClient.connect(),
+    ]);
+
+    await agClient.request("register_session", {
+      workspaceRoot: tmpWork,
+      lsAddress: "127.0.0.1:51111",
+      csrfToken: "r1-csrf-secret",
+    });
+    await agNoRootClient.request("register_session", {});
+    await gemClient.request("register_session", {});
+
+    // 2. Relative file_paths uses calling session's registered workspaceRoot (not daemon cwd)
+    const missingRootErr = await agNoRootClient.callTool("ask_web_ai", {
+      provider: "gemini_app",
+      prompt: "Should fail without workspaceRoot",
+      file_paths: ["session-rel.txt"],
+    });
+    assert.equal(missingRootErr.isError, true);
+    assert.match(missingRootErr.content[0].text, /workspace_root is required/i);
+
+    const relAskPromise = agClient.callTool("ask_web_ai", {
+      provider: "gemini_app",
+      prompt: "Read relative file from session workspaceRoot",
+      file_paths: ["session-rel.txt"],
+    });
+    await waitFor(() => triggerCalls.length === 1);
+    const relJobId = triggerCalls[0].jobId;
+
+    // 5a. Antigravity cannot submit_result for a to_gemini_app job
+    const badAgSubmit = await agClient.callTool("web_ai_job", {
+      action: "submit_result",
+      job_id: relJobId,
+      status: "completed",
+      markdown: "illegal cross-direction submit",
+    });
+    assert.equal(badAgSubmit.isError, true);
+    assert.match(badAgSubmit.content[0].text, /direction mismatch/i);
+
+    const relClaim = JSON.parse(
+      (await gemClient.callTool("hub_claim_job", { job_id: relJobId })).content[0].text
+    );
+    assert.equal(relClaim.ok, true);
+    assert.match(relClaim.job.prompt, /from-session-root/);
+    await gemClient.callTool("hub_submit_result", {
+      job_id: relJobId,
+      status: "completed",
+      markdown: "ok-rel",
+    });
+    const relAskRes = await relAskPromise;
+    assert.equal(relAskRes.isError ?? false, false);
+    assert.match(relAskRes.content[0].text, /ok-rel/);
+
+    // 5b. Gemini.app cannot hub_submit_result for a to_antigravity job
+    const invRes = JSON.parse(
+      (
+        await gemClient.callTool("invoke_antigravity", {
+          prompt: "Async Flow B job",
+          workspace_root: tmpWork,
+          wait: false,
+        })
+      ).content[0].text
+    );
+    assert.equal(invRes.ok, true);
+    const flowBJobId = invRes.jobId;
+    const badGemSubmit = await gemClient.callTool("hub_submit_result", {
+      job_id: flowBJobId,
+      status: "completed",
+      markdown: "illegal cross-direction submit",
+    });
+    assert.equal(badGemSubmit.isError, true);
+    assert.match(badGemSubmit.content[0].text, /direction mismatch/i);
+    await agClient.callTool("web_ai_job", {
+      action: "submit_result",
+      job_id: flowBJobId,
+      status: "completed",
+      markdown: "legit-ag-submit",
+    });
+
+    // 3. Timeout cancels the live to_gemini_app job so it never stays queued/orphan
+    const timedOutDispatch = await daemon.dispatchGeminiAppJob({
+      prompt: "Unclaimed job should cancel on timeout",
+      newChat: false,
+      extractFormat: "markdown",
+      timeoutMs: 60,
+      wait: true,
+    });
+    assert.equal(timedOutDispatch.settled.status, "timeout");
+    const liveAfterTimeout = daemon.broker.getJob(timedOutDispatch.job.jobId);
+    assert.equal(liveAfterTimeout.status, "cancelled");
+    assert.equal(daemon.broker.listPending("to_gemini_app").length, 0);
+
+    // 4. web_ai_job(action="start") respects fallbackToChromeWeb and allow_fallback
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        geminiApp: {
+          enabled: true,
+          triggerMode: "disabled",
+          restoreFocus: false,
+          restoreFocusDelayMs: 0,
+          claimTimeoutMs: 5000,
+          resultTimeoutMs: 5000,
+          fallbackToChromeWeb: true,
+          overflowToChromeWeb: false,
+        },
+        antigravity: {
+          defaultModel: "flash",
+          autoLaunch: false,
+          launchTimeoutMs: 2000,
+          maxDepth: 1,
+        },
+        downstreamServers: {},
+      }),
+      "utf8"
+    );
+    await agClient.callTool("web_ai_status", { action: "reload" });
+
+    chromeWs = new WebSocket(`ws://127.0.0.1:${info.chromeBridgePort}`);
+    await new Promise((resolve, reject) => {
+      chromeWs.once("open", resolve);
+      chromeWs.once("error", reject);
+    });
+    chromeWs.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8"));
+      if (msg.type === "request" && msg.action === "start_ask") {
+        chromeWs.send(
+          JSON.stringify({
+            type: "response",
+            id: msg.id,
+            payload: { ok: true, provider: "gemini", beforeCount: 1, watching: true },
+          })
+        );
+      }
+    });
+
+    const noFallbackStart = await agClient.callTool("web_ai_job", {
+      action: "start",
+      provider: "gemini_app",
+      prompt: "No fallback allowed",
+      allow_fallback: false,
+    });
+    assert.equal(noFallbackStart.isError, true);
+    assert.match(noFallbackStart.content[0].text, /mode_disabled/);
+
+    const fallbackStart = await agClient.callTool("web_ai_job", {
+      action: "start",
+      provider: "gemini_app",
+      prompt: "Should fallback to Chrome Web Bridge",
+      allow_fallback: true,
+    });
+    assert.equal(fallbackStart.isError ?? false, false);
+    const fbParsed = JSON.parse(fallbackStart.content[0].text);
+    assert.equal(fbParsed.ok, true);
+    assert.equal(fbParsed.provider, "gemini");
+    assert.match(fbParsed.fallbackNote, /mode_disabled/);
+
+    // 6. Clean shutdown cancels pending jobs and closes keep-alive HTTP sockets promptly
+    const pendingBeforeStop = daemon.broker.createAntigravityJob({
+      prompt: "Pending at shutdown",
+      status: "queued",
+    });
+    const healthStatus = await new Promise((resolve, reject) => {
+      const req = http.get(
+        `http://127.0.0.1:${info.port}/health`,
+        { agent: keepAliveAgent, headers: { Authorization: `Bearer ${info.token}` } },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        }
+      );
+      req.on("error", reject);
+    });
+    assert.equal(healthStatus, 200);
+
+    const stopStart = Date.now();
+    await daemon.stop();
+    const stopElapsed = Date.now() - stopStart;
+    assert.ok(stopElapsed < 2000, `daemon.stop() took too long: ${stopElapsed}ms`);
+    assert.equal(daemon.broker.getJob(pendingBeforeStop.jobId).status, "cancelled");
+    assert.equal(daemon.broker.listPending().length, 0);
+  } finally {
+    keepAliveAgent.destroy();
+    chromeWs?.close();
+    await agClient?.close();
+    await agNoRootClient?.close();
+    await gemClient?.close();
+    await daemon.stop();
+    await fs.rm(tmpBase, { recursive: true, force: true });
+    await fs.rm(tmpWork, { recursive: true, force: true });
   }
 });

@@ -210,14 +210,19 @@ async function ensureDaemonRunning(
       const daemonScriptPath = path.join(moduleDir, "hub-daemon.js");
       let exitedCode: number | null = null;
 
+      const daemonEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HUB_BASE_DIR: paths.dir,
+      };
+      delete daemonEnv.ANTIGRAVITY_CSRF_TOKEN;
+      delete daemonEnv.ANTIGRAVITY_LS_ADDRESS;
+      delete daemonEnv.ANTIGRAVITY_PROJECT_ID;
+
       const child = spawn(process.execPath, [daemonScriptPath], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
-        env: {
-          ...process.env,
-          HUB_BASE_DIR: paths.dir,
-        },
+        env: daemonEnv,
       });
       child.once("exit", (code) => {
         exitedCode = code ?? 1;

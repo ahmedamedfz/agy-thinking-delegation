@@ -82,6 +82,7 @@ interface ClientConnection {
   sessionId: string;
   role: HubClientRole;
   ws: WebSocket;
+  workspaceRoot?: string;
 }
 
 interface AsyncChromeJob {
@@ -736,16 +737,28 @@ async function preparePromptAndAttachments(options: {
   filePaths?: string[];
   attachMode?: "inline" | "upload";
   workspaceRoot?: string;
+  sessionWorkspaceRoot?: string;
 }): Promise<{
   finalPrompt: string;
   attachments: AttachmentPayload[];
   fileBytesOffloaded: number;
 }> {
-  const { prompt, filePaths, attachMode = "inline", workspaceRoot } = options;
+  const {
+    prompt,
+    filePaths,
+    attachMode = "inline",
+    workspaceRoot,
+    sessionWorkspaceRoot,
+  } = options;
   if (!filePaths || filePaths.length === 0) {
     return { finalPrompt: prompt, attachments: [], fileBytesOffloaded: 0 };
   }
-  const root = workspaceRoot ?? process.cwd();
+  const root = workspaceRoot ?? sessionWorkspaceRoot;
+  if (!root) {
+    throw new Error(
+      "workspace_root is required for file_paths when the calling session has no registered workspaceRoot."
+    );
+  }
   if (attachMode === "upload") {
     const attachments = await readFilesForUpload(root, filePaths);
     const fileBytesOffloaded = attachments.reduce((sum, a) => sum + a.bytes, 0);
@@ -944,17 +957,45 @@ export class HubDaemon {
     this.configWatcher?.close();
     this.configWatcher = null;
 
+    for (const pendingJob of this.broker.listPending()) {
+      this.broker.cancelJob(pendingJob.jobId);
+    }
+
+    const closeSockets: Promise<void>[] = [];
     for (const conn of this.clients.values()) {
       if (conn.role === "antigravity") {
         this.broker.unregisterAntigravitySession(conn.sessionId);
       }
-      try {
-        conn.ws.close(1000, "Hub shutting down");
-      } catch {
-        // Ignore close errors during shutdown.
-      }
+      closeSockets.push(
+        new Promise<void>((resolve) => {
+          if (conn.ws.readyState === WebSocket.CLOSED) {
+            resolve();
+            return;
+          }
+          const killer = setTimeout(() => {
+            try {
+              conn.ws.terminate();
+            } catch {
+              // Ignore terminate errors during shutdown.
+            }
+            resolve();
+          }, 250);
+          killer.unref?.();
+          conn.ws.once("close", () => {
+            clearTimeout(killer);
+            resolve();
+          });
+          try {
+            conn.ws.close(1000, "Hub shutting down");
+          } catch {
+            clearTimeout(killer);
+            resolve();
+          }
+        })
+      );
     }
     this.clients.clear();
+    await Promise.allSettled(closeSockets);
 
     const wss = this.wss;
     this.wss = null;
@@ -967,6 +1008,8 @@ export class HubDaemon {
     const httpServer = this.httpServer;
     this.httpServer = null;
     if (httpServer) {
+      httpServer.closeIdleConnections?.();
+      httpServer.closeAllConnections?.();
       await new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
       });
@@ -1070,6 +1113,7 @@ export class HubDaemon {
       let result: unknown;
       if (msg.method === "register_session") {
         const parsed = RegisterSessionSchema.parse(msg.params ?? {});
+        conn.workspaceRoot = parsed.workspaceRoot;
         if (conn.role === "antigravity") {
           this.broker.registerAntigravitySession({
             sessionId: conn.sessionId,
@@ -1091,7 +1135,12 @@ export class HubDaemon {
         if (!name) {
           result = jsonError("Missing tool name in call_tool request.");
         } else {
-          result = await this.callToolForRole(conn.role, name, args);
+          result = await this.callToolForRole(
+            conn.role,
+            name,
+            args,
+            conn.workspaceRoot
+          );
         }
       } else {
         this.sendRpcError(conn.ws, msg.id, `Unknown RPC method: ${String(msg.method)}`);
@@ -1145,7 +1194,8 @@ export class HubDaemon {
   private async callToolForRole(
     role: HubClientRole,
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    sessionWorkspaceRoot?: string
   ): Promise<ToolCallResponse> {
     if (role === "antigravity") {
       if (GEMINI_APP_TOOL_NAMES.has(name)) {
@@ -1154,7 +1204,11 @@ export class HubDaemon {
         );
       }
       if (ANTIGRAVITY_TOOL_NAMES.has(name)) {
-        return await this.dispatchAntigravityTool(name, args);
+        return await this.dispatchAntigravityTool(
+          name,
+          args,
+          sessionWorkspaceRoot
+        );
       }
     } else {
       if (ANTIGRAVITY_TOOL_NAMES.has(name)) {
@@ -1334,6 +1388,9 @@ export class HubDaemon {
       completion,
       this.broker.waitForJob(job.jobId, params.timeoutMs),
     ]);
+    if (settled.status === "timeout") {
+      this.broker.cancelJob(job.jobId);
+    }
     return { job, settled };
   }
 
@@ -1346,7 +1403,8 @@ export class HubDaemon {
 
   private async dispatchAntigravityTool(
     name: string,
-    rawArgs: Record<string, unknown>
+    rawArgs: Record<string, unknown>,
+    sessionWorkspaceRoot?: string
   ): Promise<ToolCallResponse> {
     try {
       if (name === "web_ai_status") {
@@ -1356,10 +1414,16 @@ export class HubDaemon {
         return await this.handleWebAiChats(WebAiChatsSchema.parse(rawArgs));
       }
       if (name === "ask_web_ai") {
-        return await this.handleAskWebAi(AskWebAiSchema.parse(rawArgs));
+        return await this.handleAskWebAi(
+          AskWebAiSchema.parse(rawArgs),
+          sessionWorkspaceRoot
+        );
       }
       if (name === "web_ai_job") {
-        return await this.handleWebAiJob(WebAiJobSchema.parse(rawArgs));
+        return await this.handleWebAiJob(
+          WebAiJobSchema.parse(rawArgs),
+          sessionWorkspaceRoot
+        );
       }
       return jsonError(`Unknown tool "${name}".`);
     } catch (err) {
@@ -1540,7 +1604,8 @@ export class HubDaemon {
   }
 
   private async handleAskWebAi(
-    args: z.infer<typeof AskWebAiSchema>
+    args: z.infer<typeof AskWebAiSchema>,
+    sessionWorkspaceRoot?: string
   ): Promise<ToolCallResponse> {
     const dispatch = resolveGeminiDispatchOptions({
       prompt: args.prompt,
@@ -1559,6 +1624,7 @@ export class HubDaemon {
         filePaths: args.file_paths,
         attachMode: args.attach_mode,
         workspaceRoot: args.workspace_root,
+        sessionWorkspaceRoot,
       });
       finalPrompt = prepared.finalPrompt;
       attachments = prepared.attachments;
@@ -1936,7 +2002,8 @@ export class HubDaemon {
   }
 
   private async handleWebAiJob(
-    args: z.infer<typeof WebAiJobSchema>
+    args: z.infer<typeof WebAiJobSchema>,
+    sessionWorkspaceRoot?: string
   ): Promise<ToolCallResponse> {
     // Incoming Flow B handlers (Antigravity side)
     if (args.action === "claim_incoming") {
@@ -1954,6 +2021,15 @@ export class HubDaemon {
     if (args.action === "submit_result") {
       if (!args.job_id) {
         return jsonError("Parameter 'job_id' is required for action='submit_result'.");
+      }
+      const existingJob = this.broker.getJob(args.job_id);
+      if (!existingJob) {
+        return jsonError(`Unknown job_id: ${args.job_id}`);
+      }
+      if (existingJob.direction !== "to_antigravity") {
+        return jsonError(
+          `Role/direction mismatch: Antigravity cannot submit result for job "${args.job_id}" with direction "${existingJob.direction}".`
+        );
       }
       const outcome = this.broker.submitResult(args.job_id, {
         status: args.status ?? "completed",
@@ -2217,12 +2293,25 @@ export class HubDaemon {
             filePaths: args.file_paths,
             attachMode: args.attach_mode,
             workspaceRoot: args.workspace_root,
+            sessionWorkspaceRoot,
           });
 
-        const effectiveProvider = this.resolveSingleProvider(
+        let effectiveProvider = this.resolveSingleProvider(
           args.provider,
           args.silent
         );
+        const bridge = this.getBridge();
+
+        if (
+          effectiveProvider === "gemini_app" &&
+          this.config.geminiApp.overflowToChromeWeb &&
+          this.broker.listPending("to_gemini_app").length > 0 &&
+          bridge.isConnected()
+        ) {
+          effectiveProvider = "gemini";
+        }
+
+        let fallbackNote: string | undefined;
         if (effectiveProvider === "gemini_app") {
           const dispatched = await this.dispatchGeminiAppJob({
             prompt: finalPrompt,
@@ -2234,31 +2323,42 @@ export class HubDaemon {
             wait: false,
           });
           if (dispatched.preconditionFailure) {
-            return jsonError({
-              ok: false,
+            const { status, reason } = dispatched.preconditionFailure;
+            if (
+              this.config.geminiApp.fallbackToChromeWeb &&
+              args.allow_fallback &&
+              bridge.isConnected()
+            ) {
+              effectiveProvider = "gemini";
+              fallbackNote = `fallback from gemini_app (${status}: ${reason})`;
+            } else {
+              return jsonError({
+                ok: false,
+                provider: "gemini_app",
+                status,
+                reason,
+              });
+            }
+          } else {
+            this.brokerJobMeta.set(dispatched.job.jobId, {
+              startedAt: Date.now(),
+              promptChars: finalPrompt.length,
+              fileBytesOffloaded,
+              extractFormat: args.extract_format,
+              recorded: false,
+            });
+            return jsonText({
+              ok: true,
+              job_id: dispatched.job.jobId,
               provider: "gemini_app",
-              status: dispatched.preconditionFailure.status,
-              reason: dispatched.preconditionFailure.reason,
+              status: dispatched.job.status,
+              triggerMode: this.config.geminiApp.triggerMode,
             });
           }
-          this.brokerJobMeta.set(dispatched.job.jobId, {
-            startedAt: Date.now(),
-            promptChars: finalPrompt.length,
-            fileBytesOffloaded,
-            extractFormat: args.extract_format,
-            recorded: false,
-          });
-          return jsonText({
-            ok: true,
-            job_id: dispatched.job.jobId,
-            provider: "gemini_app",
-            status: dispatched.job.status,
-            triggerMode: this.config.geminiApp.triggerMode,
-          });
         }
 
         const newJobId = `job_${randomUUID().slice(0, 10)}`;
-        const startRes = await this.getBridge().startAsk({
+        const startRes = await bridge.startAsk({
           provider: effectiveProvider,
           prompt: finalPrompt,
           newChat: args.new_chat,
@@ -2300,6 +2400,7 @@ export class HubDaemon {
           watching: Boolean(startRes.watching),
           modelStatus: startRes.modelStatus,
           folderLink: startRes.folderLink,
+          ...(fallbackNote ? { fallbackNote } : {}),
         });
       } catch (err) {
         return jsonError(
@@ -2656,6 +2757,15 @@ export class HubDaemon {
   private handleHubSubmitResult(
     args: z.infer<typeof HubSubmitResultSchema>
   ): ToolCallResponse {
+    const existingJob = this.broker.getJob(args.job_id);
+    if (!existingJob) {
+      return jsonError(`Unknown job_id: ${args.job_id}`);
+    }
+    if (existingJob.direction !== "to_gemini_app") {
+      return jsonError(
+        `Role/direction mismatch: Gemini.app cannot submit result for job "${args.job_id}" with direction "${existingJob.direction}".`
+      );
+    }
     const outcome = this.broker.submitResult(args.job_id, {
       status: args.status,
       markdown: args.markdown,

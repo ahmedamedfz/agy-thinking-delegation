@@ -237,8 +237,22 @@ async function ensureDaemonRunning(
           return started;
         }
         if (exitedCode !== null) {
+          let detail = "";
+          try {
+            const lastErr = (
+              await fs.readFile(
+                path.join(paths.dir, "daemon-last-error.log"),
+                "utf8"
+              )
+            ).trim();
+            if (lastErr) {
+              detail = ` Last error: ${lastErr.split(/\r?\n/)[0]}`;
+            }
+          } catch {
+            // ignore missing error log
+          }
           throw new Error(
-            `agy-mcp-hub daemon exited prematurely with code ${exitedCode}.`
+            `agy-mcp-hub daemon exited prematurely with code ${exitedCode}.${detail}`
           );
         }
         await sleep(100);

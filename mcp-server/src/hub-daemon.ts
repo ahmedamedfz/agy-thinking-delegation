@@ -810,6 +810,7 @@ export class HubDaemon {
   private interpolatedSecrets: Record<string, string[]> = {};
   private token = "";
   private bridge: ExtensionBridge | null = null;
+  private chromeBridgeError: string | null = null;
   private metrics = new MetricsTracker();
   private downstreamPool = new DownstreamPool();
   private broker = new JobBroker();
@@ -869,8 +870,7 @@ export class HubDaemon {
     let httpServer: http.Server | undefined;
     let wss: WebSocketServer | undefined;
     try {
-      this.bridge = new ExtensionBridge(chromeBridgePort, this.allowLocalTest);
-      await this.bridge.start();
+      await this.tryStartChromeBridge(chromeBridgePort);
 
       const hubPort = this.portOverride ?? this.config.hub.port;
       httpServer = http.createServer((req, res) => {
@@ -927,7 +927,7 @@ export class HubDaemon {
       this.httpServer = httpServer;
       this.wss = wss;
       this.boundPort = (httpServer.address() as AddressInfo).port;
-      const boundChromePort = this.bridge.getBoundPort();
+      const boundChromePort = this.bridge?.getBoundPort() ?? 0;
 
       const daemonPayload: DaemonFilePayload = {
         pid: process.pid,
@@ -937,6 +937,9 @@ export class HubDaemon {
         startedAt: new Date().toISOString(),
       };
       await writeJsonAtomic(this.paths.daemonPath, daemonPayload);
+      await fs
+        .unlink(path.join(this.paths.dir, "daemon-last-error.log"))
+        .catch(() => {});
 
       if (this.enableConfigWatch) {
         this.configWatcher = watchHubConfig(this.paths.configPath, (res) => {
@@ -1284,6 +1287,11 @@ export class HubDaemon {
       process.env,
       this.interpolatedSecrets
     );
+    if (!this.bridge) {
+      const retryPort =
+        this.chromeBridgePortOverride ?? this.config.hub.chromeBridgePort;
+      await this.tryStartChromeBridge(retryPort);
+    }
     if (alwaysBroadcast || syncRes.changed) {
       this.broadcastToolsChanged(
         alwaysBroadcast ? "config_reload" : "downstream_changed"
@@ -1294,6 +1302,11 @@ export class HubDaemon {
       usedDefaults: loaded.usedDefaults,
       changed: syncRes.changed,
       warnings: loaded.warnings,
+      chromeBridge: {
+        connected: this.bridge?.isConnected() ?? false,
+        port: this.bridge?.getBoundPort() ?? 0,
+        ...(this.chromeBridgeError ? { error: this.chromeBridgeError } : {}),
+      },
       downstream: syncRes.statuses,
     };
   }
@@ -1430,9 +1443,31 @@ export class HubDaemon {
     return { job, settled };
   }
 
+  private async tryStartChromeBridge(port: number): Promise<void> {
+    const candidate = new ExtensionBridge(port, this.allowLocalTest);
+    try {
+      await candidate.start();
+      this.bridge = candidate;
+      this.chromeBridgeError = null;
+    } catch (err) {
+      this.bridge = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.chromeBridgeError = msg;
+      await candidate.closeAsync().catch(() => {});
+      console.error(
+        `[agy-mcp-hub] Chrome Extension bridge unavailable on 127.0.0.1:${port} (continuing in degraded mode): ${msg}`
+      );
+    }
+  }
+
   private getBridge(): ExtensionBridge {
     if (!this.bridge) {
-      throw new Error("Chrome Extension bridge is not started.");
+      const detail = this.chromeBridgeError
+        ? ` (${this.chromeBridgeError})`
+        : "";
+      throw new Error(
+        `Chrome Extension bridge is unavailable${detail}. Stop older bridge processes or change hub.chromeBridgePort, then run reload.`
+      );
     }
     return this.bridge;
   }
@@ -1555,11 +1590,19 @@ export class HubDaemon {
       }
     }
 
-    const status = await this.getBridge().getStatus();
+    const status = this.bridge
+      ? await this.bridge.getStatus()
+      : {
+          connected: false,
+          port: 0,
+          extensionVersion: null,
+          tabs: [],
+        };
     const installed = await this.trigger.isInstalled();
     const session = this.broker.selectAntigravitySession();
     return jsonText({
       ...status,
+      ...(this.chromeBridgeError ? { chromeBridgeError: this.chromeBridgeError } : {}),
       version: this.version,
       hubPort: this.boundPort,
       platform: this.platform,
@@ -1675,14 +1718,15 @@ export class HubDaemon {
       args.project_name,
       args.workspace_root
     );
-    const bridge = this.getBridge();
+    const bridge = this.bridge;
 
     // Parallel
     if (args.mode === "parallel") {
+      const activeBridge = this.getBridge();
       const uniqueProviders = Array.from(new Set(args.providers)) as Provider[];
       const results = await Promise.all(
         uniqueProviders.map((p) =>
-          bridge.ask({
+          activeBridge.ask({
             provider: p,
             prompt: finalPrompt,
             newChat: args.new_chat,
@@ -1739,7 +1783,8 @@ export class HubDaemon {
 
     // Cross-critique
     if (args.mode === "cross_critique") {
-      const draftRes = await bridge.ask({
+      const activeBridge = this.getBridge();
+      const draftRes = await activeBridge.ask({
         provider: args.drafter,
         prompt: finalPrompt,
         newChat: true,
@@ -1781,7 +1826,7 @@ export class HubDaemon {
         args.critic_instruction,
       ].join("\n");
 
-      const criticRes = await bridge.ask({
+      const criticRes = await activeBridge.ask({
         provider: args.critic,
         prompt: reviewPrompt,
         newChat: true,
@@ -1833,7 +1878,7 @@ export class HubDaemon {
       effectiveProvider === "gemini_app" &&
       this.config.geminiApp.overflowToChromeWeb &&
       this.broker.listPending("to_gemini_app").length > 0 &&
-      bridge.isConnected()
+      Boolean(bridge?.isConnected())
     ) {
       effectiveProvider = "gemini";
     }
@@ -1855,7 +1900,7 @@ export class HubDaemon {
         if (
           this.config.geminiApp.fallbackToChromeWeb &&
           args.allow_fallback &&
-          bridge.isConnected()
+          Boolean(bridge?.isConnected())
         ) {
           return await this.runChromeSingleAsk({
             provider: "gemini",
@@ -1908,7 +1953,7 @@ export class HubDaemon {
       if (
         this.config.geminiApp.fallbackToChromeWeb &&
         args.allow_fallback &&
-        bridge.isConnected()
+        Boolean(bridge?.isConnected())
       ) {
         return await this.runChromeSingleAsk({
           provider: "gemini",
@@ -2165,7 +2210,7 @@ export class HubDaemon {
           requestedProvider,
           args.silent
         );
-        const bridge = this.getBridge();
+        const bridge = this.bridge;
 
         let responseText = "";
         let durationMs = 0;
@@ -2188,7 +2233,7 @@ export class HubDaemon {
             if (
               this.config.geminiApp.fallbackToChromeWeb &&
               args.allow_fallback &&
-              bridge.isConnected()
+              Boolean(bridge?.isConnected())
             ) {
               usedProvider = "gemini";
             } else {
@@ -2207,7 +2252,7 @@ export class HubDaemon {
             } else if (
               this.config.geminiApp.fallbackToChromeWeb &&
               args.allow_fallback &&
-              bridge.isConnected()
+              Boolean(bridge?.isConnected())
             ) {
               usedProvider = "gemini";
             } else {
@@ -2229,7 +2274,7 @@ export class HubDaemon {
         }
 
         if (usedProvider !== "gemini_app") {
-          const askRes = await bridge.ask({
+          const askRes = await this.getBridge().ask({
             provider: usedProvider,
             prompt: editPrompt,
             newChat: args.new_chat,
@@ -2336,13 +2381,13 @@ export class HubDaemon {
           args.provider,
           args.silent
         );
-        const bridge = this.getBridge();
+        const bridge = this.bridge;
 
         if (
           effectiveProvider === "gemini_app" &&
           this.config.geminiApp.overflowToChromeWeb &&
           this.broker.listPending("to_gemini_app").length > 0 &&
-          bridge.isConnected()
+          Boolean(bridge?.isConnected())
         ) {
           effectiveProvider = "gemini";
         }
@@ -2363,7 +2408,7 @@ export class HubDaemon {
             if (
               this.config.geminiApp.fallbackToChromeWeb &&
               args.allow_fallback &&
-              bridge.isConnected()
+              Boolean(bridge?.isConnected())
             ) {
               effectiveProvider = "gemini";
               fallbackNote = `fallback from gemini_app (${status}: ${reason})`;
@@ -2395,7 +2440,7 @@ export class HubDaemon {
         }
 
         const newJobId = `job_${randomUUID().slice(0, 10)}`;
-        const startRes = await bridge.startAsk({
+        const startRes = await this.getBridge().startAsk({
           provider: effectiveProvider,
           prompt: finalPrompt,
           newChat: args.new_chat,
@@ -2797,6 +2842,7 @@ export class HubDaemon {
       chromeBridge: {
         connected: this.bridge?.isConnected() ?? false,
         port: this.bridge?.getBoundPort() ?? 0,
+        ...(this.chromeBridgeError ? { error: this.chromeBridgeError } : {}),
       },
       geminiApp: {
         enabled: this.config.geminiApp.enabled,
@@ -2934,8 +2980,20 @@ function isMainModule(metaUrl: string): boolean {
 }
 
 if (isMainModule(import.meta.url)) {
-  runDaemonCli().catch((err) => {
+  runDaemonCli().catch(async (err) => {
+    const msg = err instanceof Error ? err.message : String(err);
     console.error("[agy-mcp-hub] Fatal daemon error:", err);
+    try {
+      const paths = resolveHubPaths(process.env.HUB_BASE_DIR || undefined);
+      await fs.mkdir(paths.dir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        path.join(paths.dir, "daemon-last-error.log"),
+        `${new Date().toISOString()} ${msg}\n`,
+        { encoding: "utf8", mode: 0o600 }
+      );
+    } catch {
+      // ignore log write failure
+    }
     process.exit(1);
   });
 }

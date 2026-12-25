@@ -1200,3 +1200,121 @@ test("Final fix wave: shebangs present and symlinked hub-client.js matches entry
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Resilience: HubDaemon starts degraded when Chrome Bridge port is EADDRINUSE and recovers on reload", async () => {
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hub-busybridge-"));
+  const blocker = net.createServer();
+  await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+  const busyPort = blocker.address().port;
+
+  let triggerCalls = 0;
+  const mockTrigger = {
+    async isInstalled() {
+      return true;
+    },
+    async dispatch() {
+      triggerCalls += 1;
+      return { ok: true, status: "triggered" };
+    },
+  };
+
+  const daemon = new HubDaemon({
+    baseDir: tmpBase,
+    port: 0,
+    chromeBridgePort: busyPort,
+    allowLocalTest: true,
+    enableConfigWatch: false,
+    platform: "darwin",
+    trigger: mockTrigger,
+  });
+
+  let agClient;
+  let gemClient;
+  try {
+    const info = await daemon.start();
+    assert.ok(info.port > 0);
+    assert.equal(info.chromeBridgePort, 0);
+
+    agClient = new HubTestClient(info.port, info.token, "antigravity");
+    await agClient.connect();
+    await agClient.request("register_session", { workspaceRoot: tmpBase });
+    gemClient = new HubTestClient(info.port, info.token, "gemini-app");
+    await gemClient.connect();
+
+    // hub_status and web_ai_status must both succeed and report chromeBridge error cleanly.
+    const gemStatusRes = await gemClient.request("call_tool", {
+      name: "hub_status",
+      arguments: { action: "status" },
+    });
+    assert.equal(gemStatusRes.isError, undefined);
+    const gemStatus = JSON.parse(gemStatusRes.content[0].text);
+    assert.equal(gemStatus.chromeBridge.connected, false);
+    assert.equal(gemStatus.chromeBridge.port, 0);
+    assert.match(String(gemStatus.chromeBridge.error), /EADDRINUSE/i);
+
+    const agStatusRes = await agClient.request("call_tool", {
+      name: "web_ai_status",
+      arguments: { action: "status" },
+    });
+    assert.equal(agStatusRes.isError, undefined);
+    const agStatus = JSON.parse(agStatusRes.content[0].text);
+    assert.equal(agStatus.connected, false);
+    assert.match(String(agStatus.chromeBridgeError), /EADDRINUSE/i);
+
+    // Flow A (Antigravity -> Gemini.app) must still work cleanly while Chrome Bridge is degraded.
+    const askPromise = agClient.request("call_tool", {
+      name: "ask_web_ai",
+      arguments: {
+        provider: "gemini_app",
+        prompt: "Works without Chrome bridge",
+        timeout_seconds: 15,
+      },
+    });
+    const deadline = Date.now() + 2000;
+    while (triggerCalls === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const claimed = await gemClient.request("call_tool", {
+      name: "hub_claim_job",
+      arguments: {},
+    });
+    const claimedData = JSON.parse(claimed.content[0].text);
+    assert.ok(claimedData.job?.jobId);
+    await gemClient.request("call_tool", {
+      name: "hub_submit_result",
+      arguments: {
+        job_id: claimedData.job.jobId,
+        status: "completed",
+        markdown: "Gemini.app works even when 47891 is busy!",
+      },
+    });
+    const askRes = await askPromise;
+    assert.equal(askRes.isError, undefined);
+    assert.match(askRes.content[0].text, /Gemini\.app works even when 47891 is busy!/);
+
+    // Free busyPort and reload -> Chrome Bridge recovers automatically!
+    await new Promise((resolve) => blocker.close(resolve));
+    const reloadRes = await gemClient.request("call_tool", {
+      name: "hub_status",
+      arguments: { action: "reload" },
+    });
+    assert.equal(reloadRes.isError, undefined);
+
+    const recoveredStatusRes = await gemClient.request("call_tool", {
+      name: "hub_status",
+      arguments: { action: "status" },
+    });
+    const recoveredStatus = JSON.parse(recoveredStatusRes.content[0].text);
+    assert.equal(recoveredStatus.chromeBridge.port, busyPort);
+    assert.equal(recoveredStatus.chromeBridge.error, undefined);
+  } finally {
+    await agClient?.close();
+    await gemClient?.close();
+    await daemon.stop();
+    await new Promise((resolve) => {
+      if (blocker.listening) blocker.close(resolve);
+      else resolve();
+    });
+    await fs.rm(tmpBase, { recursive: true, force: true });
+  }
+});

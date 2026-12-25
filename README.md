@@ -163,15 +163,19 @@ Restart or reload Antigravity and confirm **Thinking Delegation (Unified MCP Hub
 
 ### 3. Register the Hub in `Gemini.app` (macOS)
 
-1. Open **Gemini.app** → **Settings** → **MCP / Custom Local MCP** (Add local stdio server).
-2. Configure the server using the absolute path to `hub-client.js`:
-   - **Command:** `node` (or full path from `which node` if `Gemini.app` has a minimal `PATH`)
-   - **Arguments:**
+1. Open **Gemini.app** → **Connected Apps** / **Settings** → **Connect to an MCP server**, and select the **`Local MCP`** tab.
+2. Fill in the dialog fields:
+   - **Name:** `Agy MCP Hub` *(or any label you prefer)*
+   - **Description:** `Unified MCP Hub and bidirectional bridge to Antigravity.app`
+   - **Command** *(single command line — `Gemini.app` has no separate Arguments field)*:
      ```text
-     /PATH/TO/agy-thinking-delegation/mcp-server/dist/hub-client.js --client=gemini-app
+     node /PATH/TO/agy-thinking-delegation/mcp-server/dist/hub-client.js --client=gemini-app
      ```
-   > **Note:** `Gemini.app` spawns local MCP servers with `cwd: /private/tmp`. `hub-client.js` resolves its sibling `hub-daemon.js` via `import.meta.url`, so do not rely on a relative path.
-3. On the first tool invocation inside `Gemini.app` (for example, ask Gemini to run `hub_status`), click **Always allow** on the tool approval prompt so hands-free Approach 1 execution works without repeated prompts.
+     *(Tip: if `Gemini.app` launches with a minimal `PATH`, replace `node` with the full path printed by `which node`, e.g. `/opt/homebrew/bin/node /PATH/TO/.../hub-client.js --client=gemini-app`.)*
+   - **Allow full file access:** **Check this box.** By default `Gemini.app` restricts local MCP servers to connected folders only; full file access is required so `hub-client.js` can read `~/.agy-mcp-hub/auth.token`, `~/.agy-mcp-hub/daemon.json`, and `~/.agy-mcp-hub/unified-mcp.json`, and auto-start `hub-daemon.js`.
+   > **Note:** `Gemini.app` spawns local MCP servers with `cwd: /private/tmp`. `hub-client.js` resolves its sibling `hub-daemon.js` via `import.meta.url`, so always use the absolute path to `hub-client.js`.
+3. Click **`Next`** to save and connect the server.
+4. On the first tool invocation inside `Gemini.app` (for example, ask Gemini to run `hub_status`), click **`Always allow`** on the approval prompt so hands-free Approach 1 execution works without repeated prompts.
 
 ### 4. Grant macOS Automation & Accessibility Permissions (for Approach 1)
 
@@ -293,6 +297,8 @@ To switch to Approach 2 cleanly:
 
 ## Troubleshooting
 
+- **`Gemini.app` fails to start or connect to `Agy MCP Hub`:**
+  - Verify the single **Command** field uses the absolute path to `hub-client.js` (and full path from `which node` if `node` is not in the GUI `PATH`), includes `--client=gemini-app`, and has **Allow full file access** checked so the client can read `~/.agy-mcp-hub/`.
 - **`Gemini.app` trigger fails with `needs_user_action` (`-1712`, `-1743`, `-1719`, or `-1002`):**
   - Grant **Automation** (`System Events` and `Gemini`) and **Accessibility** permissions in **System Settings → Privacy & Security**, or switch `geminiApp.triggerMode` to `"disabled"` in `~/.agy-mcp-hub/unified-mcp.json` (Approach 2).
 - **`Gemini.app` asks for confirmation on every `hub_*` tool call:**

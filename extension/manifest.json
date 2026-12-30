@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Agy Thinking Delegation Bridge",
-  "version": "0.4.2",
-  "description": "Bridges pinned Gemini and DeepSeek web tabs to the local Antigravity MCP server for token-efficient multi-model delegation.",
+  "version": "0.5.0",
+  "description": "Bridges pinned Gemini and DeepSeek web tabs to the local Agy Unified MCP Hub (v0.5.0) for token-efficient multi-model delegation.",
   "permissions": [
     "tabs",
     "storage",

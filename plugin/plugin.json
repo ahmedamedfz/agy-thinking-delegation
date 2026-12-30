@@ -1,11 +1,11 @@
 {
   "name": "thinking-delegation",
-  "displayName": "Thinking Delegation (Web AI Bridge)",
-  "description": "Delegate PM planning, consulting, research, second-opinion reviews, cross-critique, and sandboxed file reading/editing to pinned Gemini (Task & Chat/Notebook modes) and DeepSeek web tabs via a local Chrome Extension MCP bridge and the thinking-delegator agent.",
-  "version": "0.4.2",
+  "displayName": "Thinking Delegation (Unified MCP Hub)",
+  "description": "Unified local MCP Hub & bidirectional Gemini.app <-> Antigravity.app + Chrome Web Bridge. Routes brainstorming, planning, PM review, and research to Gemini.app first on macOS (or Chrome Gemini/DeepSeek tabs for background/parallel/cross-critique), enables Gemini.app to invoke Antigravity.app for coding/IDE execution, and shares downstream MCP servers across both apps.",
+  "version": "0.5.0-wip",
   "suggestedPrompts": [
-    "Check web AI bridge status and verify Gemini Task/Chat and DeepSeek tabs are ready",
-    "Ask Gemini in Task mode to act as PM and review this plan",
-    "Compare Gemini and DeepSeek perspectives on this design tradeoff"
+    "Check web AI hub status across Gemini.app, Antigravity, downstream servers, and Chrome tabs",
+    "Delegate a PM/architecture review of this workspace to Gemini.app",
+    "Compare Gemini and DeepSeek perspectives in parallel on this design tradeoff"
   ]
 }

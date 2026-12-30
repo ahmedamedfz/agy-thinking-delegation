@@ -1,13 +1,17 @@
 {
   "name": "agy-thinking-delegation-mcp",
-  "version": "0.4.2",
-  "description": "Local MCP server and WebSocket bridge for delegating prompts to pinned Gemini and DeepSeek web tabs.",
+  "version": "0.5.7",
+  "description": "Unified local MCP Hub and bidirectional Gemini.app <-> Antigravity.app + Chrome Web Bridge.",
   "type": "module",
   "main": "dist/index.js",
+  "bin": {
+    "mcp-hub-client": "dist/hub-client.js",
+    "agy-mcp-hub": "dist/hub-daemon.js"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "node --test test/plugin.test.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

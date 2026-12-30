@@ -1,4 +1,5 @@
 const DEFAULT_PORT = 47891;
+const PROTOCOL_VERSION = "0.5.0";
 const RECONNECT_ALARM = "agy_bridge_reconnect";
 const KEEPALIVE_ALARM = "agy_bridge_keepalive";
 
@@ -22,6 +23,25 @@ const PROVIDERS = {
 // Active WebSocket connection (ephemeral — re-established automatically on SW wake)
 let ws = null;
 let keepaliveTimer = null;
+let reconnectTimer = null;
+let reconnectDelayMs = 3_000;
+
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectWebSocket();
+  }, delay);
+}
 
 async function getConfig() {
   const { wsPort = DEFAULT_PORT } = await chrome.storage.local.get("wsPort");
@@ -90,11 +110,14 @@ async function connectWebSocket() {
     ws = socket;
 
     socket.addEventListener("open", async () => {
+      clearReconnectTimer();
+      reconnectDelayMs = 3_000;
       const manifest = chrome.runtime.getManifest();
       socket.send(
         JSON.stringify({
           type: "hello",
           extensionVersion: manifest.version,
+          protocolVersion: PROTOCOL_VERSION,
         })
       );
       startKeepaliveTimer();
@@ -109,17 +132,20 @@ async function connectWebSocket() {
       if (ws === socket) {
         ws = null;
         stopKeepaliveTimer();
-        await setConnectionState(false, "Disconnected from local MCP bridge");
+        await setConnectionState(false, "Disconnected from local MCP Hub bridge");
+        scheduleReconnect();
       }
     });
 
     socket.addEventListener("error", async () => {
       if (ws === socket) {
         await setConnectionState(false, `Unable to reach ws://127.0.0.1:${wsPort}`);
+        scheduleReconnect();
       }
     });
   } catch (err) {
     await setConnectionState(false, err instanceof Error ? err.message : String(err));
+    scheduleReconnect();
   }
 }
 
@@ -688,8 +714,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           "bridgeLastError",
         ]);
         const tabs = await getAllProviderStatuses();
+        const manifest = chrome.runtime.getManifest();
         sendResponse({
           ok: true,
+          extensionVersion: manifest.version,
+          protocolVersion: PROTOCOL_VERSION,
           wsPort: stored.wsPort ?? DEFAULT_PORT,
           connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
           lastError: stored.bridgeLastError ?? null,
@@ -699,6 +728,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (message.type === "POPUP_RECONNECT") {
+        clearReconnectTimer();
+        reconnectDelayMs = 3_000;
         if (typeof message.wsPort === "number" && message.wsPort > 0) {
           await chrome.storage.local.set({ wsPort: message.wsPort });
         }

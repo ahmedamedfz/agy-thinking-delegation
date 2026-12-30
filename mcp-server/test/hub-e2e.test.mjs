@@ -615,7 +615,7 @@ test("hub-client auto-spawns sibling hub-daemon.js even when cwd is os.tmpdir() 
       },
     });
     const initRes = await waitForId(1);
-    assert.equal(initRes.result.serverInfo.version, "0.5.0-wip");
+    assert.equal(initRes.result.serverInfo.version, "0.5.7");
 
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
@@ -1175,7 +1175,7 @@ test("Final fix wave: shebangs present and symlinked hub-client.js matches entry
     }
     const initRes = responses.get(1);
     assert.ok(initRes, `Timed out waiting for symlinked hub-client init. stderr=${stderr}`);
-    assert.equal(initRes.result.serverInfo.version, "0.5.0-wip");
+    assert.equal(initRes.result.serverInfo.version, "0.5.7");
   } finally {
     child.kill();
     try {

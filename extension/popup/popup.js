@@ -35,15 +35,16 @@ async function refreshState() {
 
   portInput.value = String(res.wsPort);
 
+  const versionSuffix = res.extensionVersion ? ` (v${res.extensionVersion})` : "";
   if (res.connected) {
     statusBadge.textContent = "Connected";
     statusBadge.className = "badge connected";
-    statusDetail.textContent = `Connected to ws://127.0.0.1:${res.wsPort}`;
+    statusDetail.textContent = `Connected to Hub Bridge${versionSuffix} at ws://127.0.0.1:${res.wsPort}`;
   } else {
     statusBadge.textContent = "Disconnected";
     statusBadge.className = "badge disconnected";
     statusDetail.textContent =
-      res.lastError ?? `Waiting for MCP server on port ${res.wsPort}`;
+      res.lastError ?? `Waiting for agy-mcp-hub${versionSuffix} on port ${res.wsPort}`;
   }
 
   const byName = Object.fromEntries((res.tabs || []).map((t) => [t.provider, t]));

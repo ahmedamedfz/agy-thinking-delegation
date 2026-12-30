@@ -6,6 +6,7 @@ import * as path from "node:path";
 
 import {
   GeminiAppTrigger,
+  buildFolderMatchCandidates,
   buildTriggerPrompt,
   createDefaultExecRunner,
 } from "../dist/gemini-app-trigger.js";
@@ -150,6 +151,7 @@ test('triggerMode "auto" saves clipboard, captures frontmost app, triggers Gemin
   assert.equal(calls[3].cmd, "osascript");
   const triggerScript = calls[3].args.join("\n");
   assert.match(triggerScript, /tell application "Gemini" to activate/);
+  assert.match(triggerScript, /Switch to Task/);
   const guardIdx = triggerScript.indexOf(
     'if not ((exists application process "Gemini") and (frontmost of application process "Gemini")) then error "Gemini did not become frontmost" number -1719'
   );
@@ -432,4 +434,98 @@ test("createDefaultExecRunner times out hung processes with -1712 and maps clean
   assert.equal(dispatchRes.ok, false);
   assert.equal(dispatchRes.status, "needs_user_action");
   assert.match(dispatchRes.reason ?? "", /-1712|timed out/i);
+});
+
+test("buildFolderMatchCandidates collapses homeDir to ~, walks parents, and excludes ~ and /", () => {
+  assert.deepEqual(buildFolderMatchCandidates(undefined, "/Users/alice"), []);
+  assert.deepEqual(buildFolderMatchCandidates("   ", "/Users/alice"), []);
+  assert.deepEqual(buildFolderMatchCandidates("/Users/alice", "/Users/alice"), []);
+  assert.deepEqual(buildFolderMatchCandidates("~", "/Users/alice"), []);
+  assert.deepEqual(buildFolderMatchCandidates("/", "/Users/alice"), []);
+
+  assert.deepEqual(
+    buildFolderMatchCandidates(
+      "/Users/alice/Projects/antigravity/agy-thinking-delegation/",
+      "/Users/alice"
+    ),
+    [
+      "~/Projects/antigravity/agy-thinking-delegation",
+      "~/Projects/antigravity",
+      "~/Projects",
+    ]
+  );
+
+  assert.deepEqual(
+    buildFolderMatchCandidates("~/Projects/app/sub", "/Users/alice"),
+    ["~/Projects/app/sub", "~/Projects/app", "~/Projects"]
+  );
+
+  assert.deepEqual(
+    buildFolderMatchCandidates("/opt/work/repo/", "/Users/alice"),
+    ["/opt/work/repo", "/opt/work", "/opt"]
+  );
+});
+
+test('triggerMode "auto" with workspaceRoot injects Folders selection after Switch to Task and before Cmd+V, with Escape fallback', async () => {
+  const calls = [];
+  const runner = async (cmd, args, input) => {
+    calls.push({ cmd, args, input });
+    if (cmd === "pbpaste") return { stdout: "saved", stderr: "", code: 0 };
+    if (cmd === "osascript" && args.join("\n").includes("bundle identifier")) {
+      return { stdout: "com.google.antigravity\n", stderr: "", code: 0 };
+    }
+    return { stdout: "", stderr: "", code: 0 };
+  };
+
+  const trigger = new GeminiAppTrigger(runner, "darwin");
+  const home = os.homedir();
+  const res = await trigger.dispatch({
+    jobId: "job-folder-1",
+    newChat: true,
+    triggerMode: "auto",
+    restoreFocus: false,
+    restoreFocusDelayMs: 0,
+    workspaceRoot: path.posix.join(home, "Projects", "antigravity", "agy-thinking-delegation"),
+  });
+
+  assert.equal(res.ok, true);
+  const triggerScript = calls[3].args.join("\n");
+  const switchIdx = triggerScript.indexOf("Switch to Task");
+  const foldersIdx = triggerScript.indexOf('if bHelp is "Folders"');
+  const candidateIdx = triggerScript.indexOf('"~/Projects/antigravity/agy-thinking-delegation"');
+  const escapeIdx = triggerScript.indexOf("key code 53");
+  const pasteIdx = triggerScript.indexOf('keystroke "v" using command down');
+
+  assert.ok(switchIdx > 0, "Expected Switch to Task");
+  assert.ok(foldersIdx > switchIdx, "Folders selection must run after Switch to Task");
+  assert.ok(candidateIdx > foldersIdx, "Expected tilde-collapsed candidate in script");
+  assert.ok(escapeIdx > candidateIdx, "Expected Escape fallback when no folder matches");
+  assert.ok(pasteIdx > escapeIdx, "Cmd+V must run after Folders selection");
+  assert.equal(triggerScript.includes("Add new folder"), false);
+});
+
+test('triggerMode "auto" without workspaceRoot omits Folders selection block', async () => {
+  const calls = [];
+  const runner = async (cmd, args, input) => {
+    calls.push({ cmd, args, input });
+    if (cmd === "pbpaste") return { stdout: "saved", stderr: "", code: 0 };
+    if (cmd === "osascript" && args.join("\n").includes("bundle identifier")) {
+      return { stdout: "com.google.antigravity\n", stderr: "", code: 0 };
+    }
+    return { stdout: "", stderr: "", code: 0 };
+  };
+
+  const trigger = new GeminiAppTrigger(runner, "darwin");
+  const res = await trigger.dispatch({
+    jobId: "job-no-folder",
+    newChat: true,
+    triggerMode: "auto",
+    restoreFocus: false,
+    restoreFocusDelayMs: 0,
+  });
+
+  assert.equal(res.ok, true);
+  const triggerScript = calls[3].args.join("\n");
+  assert.equal(triggerScript.includes('if bHelp is "Folders"'), false);
+  assert.equal(triggerScript.includes("folderCandidates"), false);
 });

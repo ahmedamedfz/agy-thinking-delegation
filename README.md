@@ -1,6 +1,6 @@
 # Agy Thinking Delegation
 
-**Agy Thinking Delegation** (`v0.5.0-wip`) is a **Unified Local MCP Hub + Bidirectional `Gemini.app ⇄ Antigravity.app` Bridge + Chrome Extension (Manifest V3)** bundle.
+**Agy Thinking Delegation** (`v0.5.7`) is a **Unified Local MCP Hub + Bidirectional `Gemini.app ⇄ Antigravity.app` Bridge + Chrome Extension (Manifest V3)** bundle.
 
 It connects **Antigravity.app** (your local coding/IDE executor), **Gemini.app** (the native macOS Gemini desktop app), and pinned **Gemini** (`gemini.google.com`) / **DeepSeek** (`chat.deepseek.com`) Chrome tabs through a single authenticated loopback daemon (`agy-mcp-hub`), while sharing downstream MCP servers across both desktop clients.
 
@@ -15,7 +15,7 @@ It connects **Antigravity.app** (your local coding/IDE executor), **Gemini.app**
   - Routes brainstorming, planning, PM review, research, synthesis, drafting, and macOS native context to **`Gemini.app`** by default (`silent: false`), keeping code edits, builds, tests, git, and browser DevTools in **`Antigravity.app`**.
   - Set `silent: true` for quiet background runs without switching UI focus, or use `provider: "gemini" | "deepseek"` / `mode: "parallel"` / `mode: "cross_critique"` to route through Chrome tabs.
 - **Bidirectional Delegation**:
-  - **Flow A (`Antigravity.app → Gemini.app`):** Antigravity queues the full prompt and workspace context in the Hub (`JobBroker`), triggers `Gemini.app` with a tiny opaque job pointer (preserving plain-text clipboard contents via `pbpaste`/`pbcopy` and restoring focus), and `Gemini.app` pulls the full payload via `hub_claim_job` and returns results via `hub_submit_result`.
+  - **Flow A (`Antigravity.app → Gemini.app`):** Antigravity queues the full prompt and workspace context in the Hub (`JobBroker`), triggers `Gemini.app` in **Task** mode with a tiny opaque job pointer (preserving plain-text clipboard contents via `pbpaste`/`pbcopy`, automatically selecting a matching pre-approved folder from the **Folders** dropdown when `workspace_root` or the active session workspace is available to avoid repeated approval prompts on `new_chat`, and restoring focus), and `Gemini.app` pulls the full payload via `hub_claim_job` and returns results via `hub_submit_result`.
   - **Flow B (`Gemini.app → Antigravity.app`):** `Gemini.app` calls `invoke_antigravity`, which launches `Antigravity.app` if offline (macOS), creates an Antigravity conversation via local `ConversationService`, and returns the result via `web_ai_job(action="submit_result")` (with a `RUN_STATE_IDLE` safety net and a `queued_manual` / `claim_incoming` fallback if credentials are absent).
 - **4 Focused Hub Tools per Client**:
   - **Antigravity.app:** `web_ai_status`, `web_ai_chats`, `ask_web_ai`, `web_ai_job`
@@ -179,7 +179,7 @@ Restart or reload Antigravity and confirm **Thinking Delegation (Unified MCP Hub
 
 ### 4. Grant macOS Automation & Accessibility Permissions (for Approach 1)
 
-By default (`geminiApp.triggerMode: "auto"`), `agy-mcp-hub` sends a tiny single-line pointer (`[AGY-HUB job:<id>] ...`) to `Gemini.app` via `osascript` / `System Events`, preserves plain-text clipboard contents via `pbpaste`/`pbcopy`, and restores focus to your previous app.
+By default (`geminiApp.triggerMode: "auto"`), `agy-mcp-hub` switches `Gemini.app` to **Task** mode, selects the best-matching previously approved local folder from the **Folders** dropdown when `workspace_root` (or the active Antigravity session workspace) is provided—skipping if a folder is already attached and dismissing with Escape if no pre-approved folder matches without ever clicking **`Add new folder…`**—then sends a tiny single-line pointer (`[AGY-HUB job:<id>] ...`) via `osascript` / `System Events`, preserves plain-text clipboard contents via `pbpaste`/`pbcopy`, and restores focus to your previous app.
 
 1. When macOS prompts for permission to control **System Events** and **Gemini**, click **Allow**.
 2. Also verify **System Settings → Privacy & Security**:
@@ -211,7 +211,7 @@ The Hub reads `~/.agy-mcp-hub/unified-mcp.json` on startup, watches it for live 
     "triggerMode": "auto",
     "restoreFocus": true,
     "restoreFocusDelayMs": 600,
-    "claimTimeoutMs": 30000,
+    "claimTimeoutMs": 60000,
     "resultTimeoutMs": 600000,
     "fallbackToChromeWeb": true,
     "overflowToChromeWeb": false
@@ -315,6 +315,11 @@ To switch to Approach 2 cleanly:
 ---
 
 ## Changelog
+
+### v0.5.7
+- **Automatic `Gemini.app` Task-Mode Folder Selection:** `GeminiAppTrigger` now accepts `workspaceRoot` (propagated from `args.workspace_root ?? sessionWorkspaceRoot` in `hub-daemon.ts`), walks parent directories via `buildFolderMatchCandidates()`, switches `Gemini.app` to **Task** mode, and picks the best-matching previously approved folder from the **Folders** dropdown before pasting—preventing repeated local disk approval prompts on `new_chat` delegations. Already-attached folders are skipped (`Remove this selection`), unmatched folders are dismissed cleanly with Escape, and `Add new folder…` is never clicked.
+- **Hub Client & Config Resilience:** `HubRpcClient` now auto-reconnects when the daemon restarts, `resolveHubPaths()` falls back to `os.userInfo().homedir` when sandboxed, and the default `geminiApp.claimTimeoutMs` is bumped from `30000ms` to `60000ms`.
+- **Chrome Extension `v0.5.0` Alignment:** Updated extension manifest description/version and popup UI/worker metadata for the Unified MCP Hub.
 
 ### v0.5.0-wip
 - **Unified Local MCP Hub (`agy-mcp-hub`) & Thin Stdio Clients (`hub-client.js`):** Single authenticated loopback daemon (`127.0.0.1:47892`) serving both `--client=antigravity` and `--client=gemini-app` over WebSocket RPC, plus shared `downstreamServers` (stdio/HTTP/SSE) with client ACLs and live config hot-reload (`~/.agy-mcp-hub/unified-mcp.json`).

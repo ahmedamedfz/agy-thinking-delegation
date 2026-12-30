@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as fsSync from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { z } from "zod";
@@ -64,7 +65,7 @@ export const GeminiAppConfigSchema = z
     triggerMode: TriggerModeSchema.default("auto"),
     restoreFocus: z.boolean().default(true),
     restoreFocusDelayMs: z.number().int().min(0).default(600),
-    claimTimeoutMs: z.number().int().min(1000).default(30000),
+    claimTimeoutMs: z.number().int().min(1000).default(60000),
     resultTimeoutMs: z.number().int().min(1000).default(600000),
     fallbackToChromeWeb: z.boolean().default(true),
     overflowToChromeWeb: z.boolean().default(false),
@@ -117,7 +118,21 @@ const ENV_VAR_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
 /** Resolves standard hub state and configuration file paths under baseDir (default ~/.agy-mcp-hub). */
 export function resolveHubPaths(baseDir?: string): HubPaths {
-  const dir = baseDir ?? path.join(os.homedir(), ".agy-mcp-hub");
+  let dir = baseDir;
+  if (!dir) {
+    const homeCandidate = path.join(os.homedir(), ".agy-mcp-hub");
+    if (fsSync.existsSync(homeCandidate)) {
+      dir = homeCandidate;
+    } else {
+      try {
+        const realHome = os.userInfo().homedir;
+        const realCandidate = path.join(realHome, ".agy-mcp-hub");
+        dir = fsSync.existsSync(realCandidate) ? realCandidate : homeCandidate;
+      } catch {
+        dir = homeCandidate;
+      }
+    }
+  }
   return {
     dir,
     configPath: path.join(dir, "unified-mcp.json"),

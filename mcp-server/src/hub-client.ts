@@ -16,7 +16,7 @@ import { WebSocket } from "ws";
 import type { HubClientRole } from "./hub-config.js";
 import { resolveHubPaths, type HubPaths } from "./hub-config.js";
 
-const CLIENT_VERSION = "0.5.0-wip";
+const CLIENT_VERSION = "0.5.7";
 const DAEMON_START_TIMEOUT_MS = 10_000;
 const LOCK_STALE_MS = 15_000;
 const RPC_TIMEOUT_MS = 660_000;
@@ -276,13 +276,31 @@ async function ensureDaemonRunning(
 }
 
 class HubRpcClient {
-  private readonly ws: WebSocket;
+  private ws: WebSocket | null = null;
   private readonly pending = new Map<string, PendingRpc>();
+  private readonly paths: HubPaths;
+  private readonly role: HubClientRole;
+  private readonly sessionParams: Record<string, unknown>;
   private readonly onToolsChanged: () => void;
+  private reconnectPromise: Promise<void> | null = null;
+  private closed = false;
 
-  private constructor(ws: WebSocket, onToolsChanged: () => void) {
-    this.ws = ws;
+  private constructor(
+    ws: WebSocket,
+    paths: HubPaths,
+    role: HubClientRole,
+    sessionParams: Record<string, unknown>,
+    onToolsChanged: () => void
+  ) {
+    this.paths = paths;
+    this.role = role;
+    this.sessionParams = sessionParams;
     this.onToolsChanged = onToolsChanged;
+    this.attachSocket(ws);
+  }
+
+  private attachSocket(ws: WebSocket): void {
+    this.ws = ws;
 
     ws.on("message", (raw) => {
       let msg: {
@@ -317,6 +335,9 @@ class HubRpcClient {
     });
 
     ws.on("close", () => {
+      if (this.ws === ws) {
+        this.ws = null;
+      }
       for (const [id, req] of this.pending.entries()) {
         clearTimeout(req.timer);
         req.reject(new Error("Disconnected from agy-mcp-hub daemon."));
@@ -325,12 +346,11 @@ class HubRpcClient {
     });
   }
 
-  static connect(
+  private static openSocket(
     port: number,
     token: string,
-    role: HubClientRole,
-    onToolsChanged: () => void
-  ): Promise<HubRpcClient> {
+    role: HubClientRole
+  ): Promise<WebSocket> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(
         `ws://127.0.0.1:${port}/client?role=${encodeURIComponent(role)}`,
@@ -346,13 +366,68 @@ class HubRpcClient {
       ws.once("error", onError);
       ws.once("open", () => {
         ws.removeListener("error", onError);
-        resolve(new HubRpcClient(ws, onToolsChanged));
+        resolve(ws);
       });
     });
   }
 
-  call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    if (this.ws.readyState !== WebSocket.OPEN) {
+  static async connect(
+    port: number,
+    token: string,
+    paths: HubPaths,
+    role: HubClientRole,
+    sessionParams: Record<string, unknown>,
+    onToolsChanged: () => void
+  ): Promise<HubRpcClient> {
+    const ws = await HubRpcClient.openSocket(port, token, role);
+    const client = new HubRpcClient(
+      ws,
+      paths,
+      role,
+      sessionParams,
+      onToolsChanged
+    );
+    await client.sendOnSocket(ws, "register_session", sessionParams);
+    return client;
+  }
+
+  private async ensureConnected(): Promise<WebSocket> {
+    if (this.closed) {
+      throw new Error("Hub client is closed.");
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.ws;
+    }
+    if (!this.reconnectPromise) {
+      this.reconnectPromise = (async () => {
+        const daemon = await ensureDaemonRunning(this.paths);
+        const ws = await HubRpcClient.openSocket(
+          daemon.port,
+          daemon.token,
+          this.role
+        );
+        this.attachSocket(ws);
+        await this.sendOnSocket(ws, "register_session", this.sessionParams);
+        console.error(
+          `[thinking-delegation-bridge] Reconnected to agy-mcp-hub daemon (hub=127.0.0.1:${daemon.port})`
+        );
+      })().finally(() => {
+        this.reconnectPromise = null;
+      });
+    }
+    await this.reconnectPromise;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("Not connected to agy-mcp-hub daemon.");
+    }
+    return this.ws;
+  }
+
+  private sendOnSocket<T>(
+    ws: WebSocket,
+    method: string,
+    params: Record<string, unknown> = {}
+  ): Promise<T> {
+    if (ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("Not connected to agy-mcp-hub daemon."));
     }
     const id = randomUUID();
@@ -369,13 +444,19 @@ class HubRpcClient {
         timer,
       });
 
-      this.ws.send(JSON.stringify({ type: "request", id, method, params }));
+      ws.send(JSON.stringify({ type: "request", id, method, params }));
     });
   }
 
+  async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    const ws = await this.ensureConnected();
+    return this.sendOnSocket<T>(ws, method, params);
+  }
+
   close(): void {
+    this.closed = true;
     try {
-      this.ws.close(1000, "Client closing");
+      this.ws?.close(1000, "Client closing");
     } catch {
       // Ignore close errors during exit.
     }
@@ -404,17 +485,8 @@ export async function runHubClient(
     }
   );
 
-  const rpc = await HubRpcClient.connect(
-    daemon.port,
-    daemon.token,
-    clientRole,
-    () => {
-      void server.sendToolListChanged().catch(() => {});
-    }
-  );
-
   // Forward Antigravity session metadata strictly in-memory over authenticated loopback WS.
-  const sessionParams =
+  const sessionParams: Record<string, unknown> =
     clientRole === "antigravity"
       ? {
           workspaceRoot: process.cwd(),
@@ -430,22 +502,62 @@ export async function runHubClient(
         }
       : {};
 
-  await rpc.call("register_session", sessionParams);
+  const rpc = await HubRpcClient.connect(
+    daemon.port,
+    daemon.token,
+    paths,
+    clientRole,
+    sessionParams,
+    () => {
+      void server.sendToolListChanged().catch(() => {});
+    }
+  );
+
+  let stdinEnded = false;
+  let inFlightHandlers = 0;
+
+  const maybeExitAfterStdinEnd = () => {
+    if (stdinEnded && inFlightHandlers === 0) {
+      setImmediate(() => {
+        if (stdinEnded && inFlightHandlers === 0) {
+          rpc.close();
+          process.exit(0);
+        }
+      });
+    }
+  };
+
+  process.stdin.on("end", () => {
+    stdinEnded = true;
+    maybeExitAfterStdinEnd();
+  });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const res = await rpc.call<{ tools: unknown[] }>("list_tools", {});
-    return { tools: res.tools as never[] };
+    inFlightHandlers += 1;
+    try {
+      const res = await rpc.call<{ tools: unknown[] }>("list_tools", {});
+      return { tools: res.tools as never[] };
+    } finally {
+      inFlightHandlers -= 1;
+      maybeExitAfterStdinEnd();
+    }
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    const res = await rpc.call<{
-      content: unknown[];
-      isError?: boolean;
-    }>("call_tool", {
-      name: req.params.name,
-      arguments: req.params.arguments ?? {},
-    });
-    return res as never;
+    inFlightHandlers += 1;
+    try {
+      const res = await rpc.call<{
+        content: unknown[];
+        isError?: boolean;
+      }>("call_tool", {
+        name: req.params.name,
+        arguments: req.params.arguments ?? {},
+      });
+      return res as never;
+    } finally {
+      inFlightHandlers -= 1;
+      maybeExitAfterStdinEnd();
+    }
   });
 
   const transport = new StdioServerTransport();

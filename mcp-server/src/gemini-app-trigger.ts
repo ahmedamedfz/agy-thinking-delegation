@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { TriggerMode } from "./hub-config.js";
 
 export interface ExecResult {
@@ -21,6 +23,7 @@ export interface TriggerDispatchOptions {
   restoreFocus: boolean;
   restoreFocusDelayMs: number;
   platform?: NodeJS.Platform;
+  workspaceRoot?: string;
 }
 
 export type TriggerDispatchStatus =
@@ -51,7 +54,7 @@ const FRONTMOST_BUNDLE_SCRIPT =
  */
 export function buildTriggerPrompt(jobId: string): string {
   const safeJobId = jobId.replace(/[\r\n]+/g, " ").trim();
-  return `[AGY-HUB job:${safeJobId}] Call hub_claim_job(job_id="${safeJobId}"), complete the task, then call hub_submit_result(job_id="${safeJobId}", ...).`;
+  return `[AGY-HUB job:${safeJobId}] @agy-thinking-delegation Call MCP tool hub_claim_job(job_id="${safeJobId}") directly (do not use run_command or connect_folders), complete the task, then call MCP tool hub_submit_result(job_id="${safeJobId}", ...).`;
 }
 
 export function createDefaultExecRunner(
@@ -162,7 +165,167 @@ function escapeAppleScriptString(value: string): string {
     .replace(/[\r\n]+/g, " ");
 }
 
-function buildGeminiTriggerScript(newChat: boolean): string {
+/**
+ * Builds ordered folder-matching candidates (most-specific to least-specific)
+ * formatted to match Gemini.app's Folders dropdown (`~/...` under homeDir, or
+ * absolute paths outside homeDir), excluding bare `~` and `/`.
+ */
+export function buildFolderMatchCandidates(
+  workspaceRoot?: string,
+  homeDir: string = os.homedir()
+): string[] {
+  if (!workspaceRoot) return [];
+  const trimmed = workspaceRoot.trim();
+  if (!trimmed) return [];
+
+  const normHome = path.posix.normalize(homeDir.replace(/\\/g, "/")).replace(/\/+$/, "");
+  let resolved = trimmed.replace(/\\/g, "/");
+  if (resolved === "~") {
+    resolved = normHome;
+  } else if (resolved.startsWith("~/")) {
+    resolved = `${normHome}/${resolved.slice(2)}`;
+  }
+  resolved = path.posix.normalize(resolved);
+  if (resolved.length > 1) {
+    resolved = resolved.replace(/\/+$/, "");
+  }
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  let current = resolved;
+
+  while (current && current !== "/" && current !== normHome) {
+    const formatted =
+      normHome && current.startsWith(`${normHome}/`)
+        ? `~/${current.slice(normHome.length + 1)}`
+        : current;
+    if (formatted !== "~" && formatted !== "/" && !seen.has(formatted)) {
+      seen.add(formatted);
+      candidates.push(formatted);
+    }
+    const parent = path.posix.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  return candidates;
+}
+
+function buildFolderSelectionBlock(folderCandidates: string[]): string[] {
+  const appleScriptList = folderCandidates
+    .map((c) => `"${escapeAppleScriptString(c)}"`)
+    .join(", ");
+  return [
+    "  try",
+    "    set targetSA to missing value",
+    "    set folderBtn to missing value",
+    "    set alreadyHasFolder to false",
+    "    set menuOpened to false",
+    '    tell window 1 of application process "Gemini"',
+    "      set candidateSAs to {}",
+    "      try",
+    "        repeat with grp in groups of splitter group 1 of group 1",
+    "          repeat with sa in scroll areas of grp",
+    "            set end of candidateSAs to sa",
+    "          end repeat",
+    "        end repeat",
+    "      end try",
+    "      try",
+    "        repeat with sa in scroll areas of group 1",
+    "          set end of candidateSAs to sa",
+    "        end repeat",
+    "      end try",
+    "      repeat with sa in candidateSAs",
+    "        repeat with b in buttons of sa",
+    '          set bHelp to ""',
+    "          try",
+    "            set bHelp to help of b",
+    "          end try",
+    '          if bHelp is "Folders" then',
+    "            set targetSA to sa",
+    "            set folderBtn to b",
+    "            exit repeat",
+    '          else if bHelp is "Remove this selection" then',
+    "            set targetSA to sa",
+    "            set alreadyHasFolder to true",
+    "            exit repeat",
+    "          end if",
+    "        end repeat",
+    "        if targetSA is not missing value then exit repeat",
+    "      end repeat",
+    "    end tell",
+    "    if targetSA is not missing value and not alreadyHasFolder and folderBtn is not missing value then",
+    "      click folderBtn",
+    "      set menuOpened to true",
+    "      delay 0.25",
+    `      set folderCandidates to {${appleScriptList}}`,
+    "      set matchedFolder to false",
+    "      set folderScroll to missing value",
+    "      if (count of menus of targetSA) > 0 then",
+    "        set fMenu to menu 1 of targetSA",
+    "        repeat with mi in menu items of fMenu",
+    "          repeat with u in UI elements of mi",
+    '            if (role of u) is "AXScrollArea" then',
+    "              set folderScroll to u",
+    "              exit repeat",
+    "            end if",
+    "          end repeat",
+    "          if folderScroll is not missing value then exit repeat",
+    "        end repeat",
+    "        if folderScroll is not missing value then",
+    "          repeat with cand in folderCandidates",
+    "            set candText to cand as text",
+    "            repeat with subMi in menu items of folderScroll",
+    '              set subPath to ""',
+    "              try",
+    "                set subPath to value of static text 2 of subMi",
+    "              end try",
+    "              if subPath is candText then",
+    "                set isSelected to false",
+    "                try",
+    '                  if (value of attribute "AXSelected" of subMi) is true then set isSelected to true',
+    "                end try",
+    "                if not isSelected then",
+    "                  click subMi",
+    "                  delay 0.2",
+    "                else",
+    "                  key code 53",
+    "                  delay 0.1",
+    "                end if",
+    "                set menuOpened to false",
+    "                set matchedFolder to true",
+    "                exit repeat",
+    "              end if",
+    "            end repeat",
+    "            if matchedFolder then exit repeat",
+    "          end repeat",
+    "        end if",
+    "        if not matchedFolder then",
+    "          key code 53",
+    "          set menuOpened to false",
+    "          delay 0.1",
+    "        end if",
+    "      end if",
+    "    end if",
+    "    if targetSA is not missing value then",
+    "      try",
+    "        set focused of text area 1 of scroll area 1 of targetSA to true",
+    "      end try",
+    "    end if",
+    "  on error",
+    "    if menuOpened then",
+    "      try",
+    "        key code 53",
+    "      end try",
+    "    end if",
+    "  end try",
+  ];
+}
+
+function buildGeminiTriggerScript(
+  newChat: boolean,
+  folderCandidates: string[] = []
+): string {
   const lines = [
     'tell application "Gemini" to activate',
     'tell application "System Events"',
@@ -175,6 +338,17 @@ function buildGeminiTriggerScript(newChat: boolean): string {
   ];
   if (newChat) {
     lines.push('  keystroke "n" using command down', "  delay 0.15");
+  }
+  lines.push(
+    "  try",
+    '    if exists menu item "Switch to Task" of menu "View" of menu bar 1 of application process "Gemini" then',
+    '      click menu item "Switch to Task" of menu "View" of menu bar 1 of application process "Gemini"',
+    "      delay 0.15",
+    "    end if",
+    "  end try"
+  );
+  if (folderCandidates.length > 0) {
+    lines.push(...buildFolderSelectionBlock(folderCandidates));
   }
   lines.push(
     '  keystroke "v" using command down',
@@ -424,7 +598,8 @@ export class GeminiAppTrigger {
         };
       }
 
-      const script = buildGeminiTriggerScript(options.newChat);
+      const folderCandidates = buildFolderMatchCandidates(options.workspaceRoot);
+      const script = buildGeminiTriggerScript(options.newChat, folderCandidates);
       const triggerRes = await this.runner("osascript", ["-e", script]);
       // Restore the user's clipboard immediately before any focus-restore delay.
       await restoreClipboard();

@@ -162,7 +162,7 @@ test("file-broker parses 4-backtick fenced HTML CREATE_FILE and fallback fenced 
   assert.match(parsed2[0].content, /Fallback/);
 });
 
-test("MCP stdio server exposes exactly 4 unified tools in v0.5.0-wip", async () => {
+test("MCP stdio server exposes exactly 4 unified tools in v0.5.7", async () => {
   const serverPath = path.resolve("dist/index.js");
   const tmpHubDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-plugin-test-hub-"));
   const child = spawn(process.execPath, [serverPath], {
@@ -216,7 +216,7 @@ test("MCP stdio server exposes exactly 4 unified tools in v0.5.0-wip", async () 
       },
     });
     const initRes = await waitForId(1);
-    assert.equal(initRes.result.serverInfo.version, "0.5.0-wip");
+    assert.equal(initRes.result.serverInfo.version, "0.5.7");
 
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
 

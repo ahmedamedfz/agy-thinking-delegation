@@ -41,7 +41,7 @@ import {
 import { JobBroker, type BrokerJobRecord } from "./job-broker.js";
 import { MetricsTracker, type MetricStatus } from "./metrics.js";
 
-export const HUB_VERSION = "0.5.0-wip";
+export const HUB_VERSION = "0.5.7";
 const MAX_RETAINED_JOB_ENTRIES = 200;
 const TERMINAL_BROKER_STATUSES = new Set<BrokerJobRecord["status"]>([
   "completed",
@@ -195,7 +195,7 @@ const AskWebAiSchema = z.object({
     ),
   include_draft: z.boolean().optional().default(false),
   prompt: z.string().min(1),
-  new_chat: z.boolean().optional().default(true),
+  new_chat: z.boolean().optional(),
   gemini_mode: z
     .enum(["preserve", "task", "chat"])
     .optional()
@@ -235,7 +235,7 @@ const WebAiJobSchema = z.object({
   dry_run: z.boolean().optional().default(false),
   allow_create: z.boolean().optional().default(false),
   backup_id: z.string().optional(),
-  new_chat: z.boolean().optional().default(true),
+  new_chat: z.boolean().optional(),
   gemini_mode: z
     .enum(["preserve", "task", "chat"])
     .optional()
@@ -819,6 +819,7 @@ export class HubDaemon {
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private boundPort = 0;
+  private startedAt = "";
   private clients = new Map<string, ClientConnection>();
   private activeChromeJobs = new Map<string, AsyncChromeJob>();
   private brokerJobMeta = new Map<string, BrokerJobMeta>();
@@ -927,16 +928,10 @@ export class HubDaemon {
       this.httpServer = httpServer;
       this.wss = wss;
       this.boundPort = (httpServer.address() as AddressInfo).port;
+      this.startedAt = new Date().toISOString();
       const boundChromePort = this.bridge?.getBoundPort() ?? 0;
 
-      const daemonPayload: DaemonFilePayload = {
-        pid: process.pid,
-        port: this.boundPort,
-        chromeBridgePort: boundChromePort,
-        version: this.version,
-        startedAt: new Date().toISOString(),
-      };
-      await writeJsonAtomic(this.paths.daemonPath, daemonPayload);
+      await this.writeDaemonFile();
       await fs
         .unlink(path.join(this.paths.dir, "daemon-last-error.log"))
         .catch(() => {});
@@ -1291,6 +1286,9 @@ export class HubDaemon {
       const retryPort =
         this.chromeBridgePortOverride ?? this.config.hub.chromeBridgePort;
       await this.tryStartChromeBridge(retryPort);
+      if (this.bridge && this.boundPort > 0) {
+        await this.writeDaemonFile();
+      }
     }
     if (alwaysBroadcast || syncRes.changed) {
       this.broadcastToolsChanged(
@@ -1420,6 +1418,7 @@ export class HubDaemon {
           restoreFocus: this.config.geminiApp.restoreFocus,
           restoreFocusDelayMs: this.config.geminiApp.restoreFocusDelayMs,
           platform: this.platform,
+          workspaceRoot: queuedJob.workspaceRoot,
         });
         return {
           ok: res.ok,
@@ -1441,6 +1440,17 @@ export class HubDaemon {
       this.broker.cancelJob(job.jobId);
     }
     return { job, settled };
+  }
+
+  private async writeDaemonFile(): Promise<void> {
+    const daemonPayload: DaemonFilePayload = {
+      pid: process.pid,
+      port: this.boundPort,
+      chromeBridgePort: this.bridge?.getBoundPort() ?? 0,
+      version: this.version,
+      startedAt: this.startedAt || new Date().toISOString(),
+    };
+    await writeJsonAtomic(this.paths.daemonPath, daemonPayload);
   }
 
   private async tryStartChromeBridge(port: number): Promise<void> {
@@ -1600,6 +1610,10 @@ export class HubDaemon {
         };
     const installed = await this.trigger.isInstalled();
     const session = this.broker.selectAntigravitySession();
+    let geminiAppClients = 0;
+    for (const conn of this.clients.values()) {
+      if (conn.role === "gemini-app") geminiAppClients += 1;
+    }
     return jsonText({
       ...status,
       ...(this.chromeBridgeError ? { chromeBridgeError: this.chromeBridgeError } : {}),
@@ -1612,6 +1626,7 @@ export class HubDaemon {
         triggerMode: this.config.geminiApp.triggerMode,
         fallbackToChromeWeb: this.config.geminiApp.fallbackToChromeWeb,
         overflowToChromeWeb: this.config.geminiApp.overflowToChromeWeb,
+        connectedClients: geminiAppClients,
         pendingJobs: this.broker.listPending("to_gemini_app").length,
       },
       antigravity: {
@@ -1688,7 +1703,7 @@ export class HubDaemon {
   ): Promise<ToolCallResponse> {
     const dispatch = resolveGeminiDispatchOptions({
       prompt: args.prompt,
-      newChat: args.new_chat,
+      newChat: args.new_chat ?? true,
       geminiMode: args.gemini_mode,
       autoTaskForWorkspace: args.auto_task_for_workspace,
       workspaceRoot: args.workspace_root,
@@ -1887,8 +1902,8 @@ export class HubDaemon {
       const startMs = Date.now();
       const dispatched = await this.dispatchGeminiAppJob({
         prompt: finalPrompt,
-        workspaceRoot: args.workspace_root,
-        newChat: args.new_chat,
+        workspaceRoot: args.workspace_root ?? sessionWorkspaceRoot,
+        newChat: args.new_chat ?? false,
         extractFormat: args.extract_format,
         attachments,
         timeoutMs: args.timeout_seconds * 1000,
@@ -1905,7 +1920,7 @@ export class HubDaemon {
           return await this.runChromeSingleAsk({
             provider: "gemini",
             finalPrompt,
-            newChat: args.new_chat,
+            newChat: args.new_chat ?? true,
             projectName: resolvedProject,
             geminiMode: dispatch.geminiMode,
             geminiModel: args.gemini_model,
@@ -1958,7 +1973,7 @@ export class HubDaemon {
         return await this.runChromeSingleAsk({
           provider: "gemini",
           finalPrompt,
-          newChat: args.new_chat,
+          newChat: args.new_chat ?? true,
           projectName: resolvedProject,
           geminiMode: dispatch.geminiMode,
           geminiModel: args.gemini_model,
@@ -1996,7 +2011,7 @@ export class HubDaemon {
     return await this.runChromeSingleAsk({
       provider: effectiveProvider,
       finalPrompt,
-      newChat: args.new_chat,
+      newChat: args.new_chat ?? true,
       projectName: resolvedProject,
       geminiMode: dispatch.geminiMode,
       geminiModel: args.gemini_model,
@@ -2221,8 +2236,8 @@ export class HubDaemon {
           const startMs = Date.now();
           const dispatched = await this.dispatchGeminiAppJob({
             prompt: editPrompt,
-            workspaceRoot: args.workspace_root,
-            newChat: args.new_chat,
+            workspaceRoot: args.workspace_root ?? sessionWorkspaceRoot,
+            newChat: args.new_chat ?? false,
             extractFormat: "markdown",
             timeoutMs: args.timeout_seconds * 1000,
             wait: true,
@@ -2277,7 +2292,7 @@ export class HubDaemon {
           const askRes = await this.getBridge().ask({
             provider: usedProvider,
             prompt: editPrompt,
-            newChat: args.new_chat,
+            newChat: args.new_chat ?? true,
             projectName: deriveProjectName(
               args.project_name,
               args.workspace_root
@@ -2363,7 +2378,7 @@ export class HubDaemon {
       try {
         const dispatch = resolveGeminiDispatchOptions({
           prompt: args.prompt,
-          newChat: args.new_chat,
+          newChat: args.new_chat ?? true,
           geminiMode: args.gemini_mode,
           autoTaskForWorkspace: args.auto_task_for_workspace,
           workspaceRoot: args.workspace_root,
@@ -2396,8 +2411,8 @@ export class HubDaemon {
         if (effectiveProvider === "gemini_app") {
           const dispatched = await this.dispatchGeminiAppJob({
             prompt: finalPrompt,
-            workspaceRoot: args.workspace_root,
-            newChat: args.new_chat,
+            workspaceRoot: args.workspace_root ?? sessionWorkspaceRoot,
+            newChat: args.new_chat ?? false,
             extractFormat: args.extract_format,
             attachments,
             timeoutMs: args.timeout_seconds * 1000,
@@ -2443,7 +2458,7 @@ export class HubDaemon {
         const startRes = await this.getBridge().startAsk({
           provider: effectiveProvider,
           prompt: finalPrompt,
-          newChat: args.new_chat,
+          newChat: args.new_chat ?? true,
           projectName: deriveProjectName(args.project_name, args.workspace_root),
           geminiMode: dispatch.geminiMode,
           geminiModel: args.gemini_model,
